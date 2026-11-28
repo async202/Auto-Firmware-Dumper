@@ -53,3 +53,19 @@ Regression tests require the patched decompiler and its `ply` dependency:
 CHECKPOLICY=/path/to/checkpolicy SECILC=/path/to/secilc \
 PYTHONPATH=/path/to/patched-decompiler python3 scripts/test_selinux_compat.py
 ```
+
+## Vendor dump layouts
+
+`scripts/vendor_preflight.py` resolves logical blob paths in both standalone
+partitions and embedded layouts (for example `system/system/system_ext` and
+`vendor/odm`). Extract-utils receives `physical-source:logical-destination`
+entries, preserving explicit destinations, module flags and hashes. Multiple
+possible embedded sources remain an error in strict mode; they are never guessed.
+The existing large-mismatch guard in skip mode remains enabled. Firmware files
+are not changed. The JSON report records every remap and skipped entry.
+
+Run the isolated regression tests with:
+
+```sh
+python3 scripts/test_vendor_preflight.py
+```
