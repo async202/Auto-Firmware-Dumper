@@ -52,7 +52,16 @@ def physical_sources(logical):
         return []
     candidates = [logical, f'{root}/{logical}']
     candidates.extend(f'{parent}/{suffix}' for parent in embedded_roots.get(root, ()))
-    return [candidate for candidate in dict.fromkeys(candidates) if is_file(candidate)]
+    sources = []
+    for candidate in dict.fromkeys(candidates):
+        if not is_file(candidate):
+            continue
+        # DumprX may expose the same file through directory symlinks. Two
+        # spellings of one inode are not two possible firmware sources.
+        if any((dump_path / candidate).samefile(dump_path / other) for other in sources):
+            continue
+        sources.append(candidate)
+    return sources
 
 original_canonical_destinations = set()
 for raw in original.splitlines():
@@ -65,6 +74,7 @@ for raw in original.splitlines():
 entries, new_lines = 0, []
 repaired, missing, ambiguous, duplicates = [], [], [], []
 claimed_destinations = set(original_canonical_destinations)
+seen_direct_destinations = set()
 for number, raw in enumerate(original.splitlines(keepends=True), 1):
     match = parts(raw)
     if not match:
@@ -75,7 +85,13 @@ for number, raw in enumerate(original.splitlines(keepends=True), 1):
         raise SystemExit(f'::error::Suspicious proprietary source at line {number}: {src!r}')
     entries += 1
     if is_file(src):
-        new_lines.append(raw)
+        target = destination(src, extra)
+        if target in seen_direct_destinations:
+            duplicates.append({'line': number, 'source': src, 'candidate': src, 'destination': target})
+            new_lines.append(f'# GENERATED_BLOB_DUPLICATE: {raw.strip()}\n' if policy == 'skip' else raw)
+        else:
+            seen_direct_destinations.add(target)
+            new_lines.append(raw)
         continue
 
     root, sep, suffix = src.partition('/')
@@ -86,6 +102,15 @@ for number, raw in enumerate(original.splitlines(keepends=True), 1):
             options.extend((candidate, logical) for candidate in physical_sources(logical))
     elif root in partitions and sep:
         options.extend((candidate, src) for candidate in physical_sources(src))
+        # Catalogs may list both odm/... and vendor/odm/... for one file.
+        # After normalization the embedded spelling belongs to the standalone
+        # logical partition; do not create a second install rule in vendor.
+        for logical_root, parents in embedded_roots.items():
+            for parent in parents:
+                if src.startswith(parent + '/'):
+                    logical = logical_root + src[len(parent):]
+                    options.extend((candidate, logical) for candidate in physical_sources(logical))
+        options = list(dict.fromkeys(options))
 
     # The implicit location of unqualified etc/lib64/... paths is /system.
     # When multiple partitions contain same relative path, prefer /system.

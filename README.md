@@ -56,16 +56,27 @@ PYTHONPATH=/path/to/patched-decompiler python3 scripts/test_selinux_compat.py
 
 ## Vendor dump layouts
 
-`scripts/vendor_preflight.py` resolves logical blob paths in both standalone
-partitions and embedded layouts (for example `system/system/system_ext` and
-`vendor/odm`). Extract-utils receives `physical-source:logical-destination`
-entries, preserving explicit destinations, module flags and hashes. Multiple
-possible embedded sources remain an error in strict mode; they are never guessed.
-The existing large-mismatch guard in skip mode remains enabled. Firmware files
-are not changed. The JSON report records every remap and skipped entry.
+Before preflight, `scripts/prepare_vendor_source.py` makes a private copy of the
+DumprX output and normalizes it using extract-utils' own SAR/embedded-partition
+helpers. The extractor therefore sees the same paths that preflight validated.
+The original dump used for publication stays intact. Copying uses reflinks when
+available and separate file data otherwise; it never hardlinks input files.
+The temporary source is removed after successful extraction and metadata checks.
 
-Run the isolated regression tests with:
+`scripts/vendor_preflight.py` resolves logical blob paths in standalone and
+embedded layouts, preserving destinations, flags and hashes. Symlink aliases of
+the same file are not ambiguous. Catalog entries such as `odm/...` and
+`vendor/odm/...` are deduplicated after normalization. Distinct competing files
+remain ambiguous; the existing large-mismatch guard stays enabled. The JSON
+report records remaps, duplicates and missing entries.
+
+Regression tests:
 
 ```sh
 python3 scripts/test_vendor_preflight.py
+PYTHONPATH=/path/to/android_tools_extract-utils python3 scripts/test_vendor_source.py
 ```
+
+The integration test exercises preflight followed by actual extract-utils source
+initialization and file copying, checks that paths survive its normalization,
+and verifies that staging changes cannot alter the original dump.

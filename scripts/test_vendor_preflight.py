@@ -73,6 +73,20 @@ class VendorPreflightTest(unittest.TestCase):
         self.assertEqual(len(report['duplicate_entries']), 1)
         self.assertIn('GENERATED_BLOB_DUPLICATE', output)
 
+    def test_normalized_catalog_alias_is_a_duplicate(self):
+        result, output, report = self.check_list('odm/etc/a.xml\nvendor/odm/etc/a.xml\n',
+            ['odm/etc/a.xml'])
+        self.assertEqual(result.returncode, 0)
+        self.assertFalse(report['missing'])
+        self.assertEqual(len(report['duplicate_entries']), 1)
+        self.assertIn('GENERATED_BLOB_DUPLICATE: vendor/odm/etc/a.xml', output)
+
+    def test_direct_duplicate_is_reported(self):
+        result, _, report = self.check_list('system_ext/etc/a.xml\nsystem_ext/etc/a.xml\n',
+            ['system_ext/etc/a.xml'])
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(len(report['duplicate_entries']), 1)
+
     def test_large_missing_list_still_fails_in_skip_mode(self):
         result, _, report = self.check_list(''.join(f'vendor/lib/missing{i}.so\n' for i in range(21)), [])
         self.assertNotEqual(result.returncode, 0)

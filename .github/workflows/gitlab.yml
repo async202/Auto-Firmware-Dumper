@@ -471,6 +471,13 @@ jobs:
             exit 1
           }
 
+          # extract-utils normalizes SAR and embedded partitions on input.
+          # Do this before resolving paths, in a private copy of the dump.
+          source_dump="$dump"
+          dump="$GITHUB_WORKSPACE/work/vendor-source"
+          PYTHONPATH="$android/tools/extract-utils${PYTHONPATH:+:$PYTHONPATH}" \
+            python3 "$GITHUB_WORKSPACE/scripts/prepare_vendor_source.py" "$source_dump" "$dump"
+
           cd "$tree_dir"
           echo "Vendor extraction: device=$tree_brand/$tree_codename" | tee "$log"
           echo "Proprietary entries: $(grep -cEv '^[[:space:]]*(#|$)' proprietary-files.txt || true)" | tee -a "$log"
@@ -546,6 +553,7 @@ jobs:
             exit 1
           fi
           echo 'Vendor tree is complete enough to publish: proprietary files and build metadata exist.'
+          rm -rf -- "$GITHUB_WORKSPACE/work/vendor-source"
 
       - name: Upload vendor extraction diagnostics
         if: always() && inputs.GENERATE_VENDOR
