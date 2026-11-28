@@ -1,0 +1,68 @@
+diff --git a/sepolicy/cil_policy.py b/sepolicy/cil_policy.py
+index c430672..93ec6dc 100644
+--- a/sepolicy/cil_policy.py
++++ b/sepolicy/cil_policy.py
+@@ -63,6 +63,9 @@ SEPOLICY_FLAGGING_BP_PATH = Path(
+ 
+ @cache
+ def get_needed_build_flags(flagging_bp_path: Path) -> FrozenSet[str]:
++    # Android releases before se_flags have no build-flag declarations.
++    if not flagging_bp_path.exists():
++        return frozenset()
+     statements = bp_parser.parse(flagging_bp_path.read_text())  # type: ignore
+     statements = cast(List[BpModule], statements)
+ 
+@@ -537,6 +540,10 @@ def parse_dump_policy_rules(
+     file_path = Path(selinux_path, file_name)
+ 
+     if not file_path.exists():
++        # These optional partitions may have no policy of their own. Preserve
++        # the inherited environment, just as parsing an empty CIL would do.
++        if origin.partition in ('product', 'system_ext'):
++            return rules, classmap, genfs_rules, conditional_types_map
+         return None
+ 
+     classmap = parse_cil_lines(
+@@ -567,6 +574,8 @@ def parse_dump_policy_contexts(
+     verbose: bool,
+ ):
+     selinux_path = Path(dump_root, partition, 'etc/selinux')
++    if partition in ('product', 'system_ext') and not selinux_path.is_dir():
++        return {}
+ 
+     contexts_texts = {
+         context_type: split_normalize_text(
+diff --git a/sepolicy/source_te_policy_provider.py b/sepolicy/source_te_policy_provider.py
+index 9625be9..deaaf57 100644
+--- a/sepolicy/source_te_policy_provider.py
++++ b/sepolicy/source_te_policy_provider.py
+@@ -126,7 +126,9 @@ class SourceTePolicyProvider(PolicyProvider):
+ 
+         if macros:
+             # flagging_macros are not versioned and must always be loaded
+-            dir_paths.append(Path(system_sepolicy_path, 'flagging'))
++            flagging = Path(system_sepolicy_path, 'flagging')
++            if flagging.is_dir():
++                dir_paths.append(flagging)
+ 
+         extras = self.__extras(macros)
+ 
+diff --git a/sepolicy/source_text.py b/sepolicy/source_text.py
+index b660e7a..ff67c19 100644
+--- a/sepolicy/source_text.py
++++ b/sepolicy/source_text.py
+@@ -183,8 +183,13 @@ class SourceText:
+ 
+     def get_path(self, t: PolicyFileType):
+         file_paths = self.paths[t]
++        if t == PolicyFileType.FLAGGING_MACROS and not file_paths:
++            return None
+         assert len(file_paths) == 1
+         return file_paths[0]
+ 
+     def get_text(self, t: PolicyFileType):
+-        return self.texts[self.get_path(t)]
++        path = self.get_path(t)
++        if path is None and t == PolicyFileType.FLAGGING_MACROS:
++            return ''
++        return self.texts[path]

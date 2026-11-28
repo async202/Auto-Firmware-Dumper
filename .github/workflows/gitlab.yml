@@ -187,6 +187,7 @@ jobs:
           fi
           test -f "$dest/decompile_cil.py" || { echo '::error::Missing decompile_cil.py'; exit 1; }
           bash -n "$dest/decompile.sh"
+          bash scripts/patch_selinux_decompiler.sh "$dest"
           printf 'SELinux decompiler commit: %s\n' "$(git -C "$dest" rev-parse HEAD)"
 
       - name: Download firmware.zip with gdown and unpack using DumprX

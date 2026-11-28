@@ -30,3 +30,26 @@ Add this:
 - It is imperative to enter all the desired information.
 - Set the action entries to `Okay` for the trees you want to be loaded separately. If you don't want `I do not want`.
 - 50MB and over files will be compressed or deleted. Reason: go maximum file head installation size 50MB. If that happens more, it will fail.
+
+## SELinux compatibility
+
+`gitlab.yml` applies `patches/selinux-legacy-partitions.patch` to the cloned
+SELinux decompiler before running it. This supports reference branches before
+`se_flags`/`flagging_macros` existed and dumps without a separate product or
+system_ext CIL policy. Absent optional policies retain the inherited policy
+environment and any available contexts; mandatory inputs still fail normally.
+No empty input CIL files are added to the dump, and decompiler failures are not
+suppressed. If the selected upstream version no longer accepts the patch, setup
+fails explicitly so the integration can be reviewed.
+
+Validated locally against Redmi Note 9 `merlin` V13.0.2.0.SJOMIXM / Android 12:
+`lineage-19.0` and `lineage-23.2` references, including the latter's automatic
+recovery policy processing. This validates conversion completion, not recovery
+of the original vendor's exact source organization or macros.
+
+Regression tests require the patched decompiler and its `ply` dependency:
+
+```sh
+CHECKPOLICY=/path/to/checkpolicy SECILC=/path/to/secilc \
+PYTHONPATH=/path/to/patched-decompiler python3 scripts/test_selinux_compat.py
+```
