@@ -1,510 +1,2099 @@
-name: Auto Firmware Dumper (GitLab Upload)
+# WARNING: This workflow is intended only for MediaTek (MTK) firmware/devices.
+# It is not supported or validated for Qualcomm, Exynos, Unisoc, etc.
+name: Auto Firmware Dumper - MTK Only (GitLab Full Archive + Browse)
 
 on:
   workflow_dispatch:
     inputs:
       USER_NAME:
-        description: 'Name of your GitHub Account'
+        description: 'Git author name'
         required: true
-        default: 'async202'
-      USER_EMAIL:
-        description: 'E-mail of your GitHub Account'
-        required: true
-        default: ''
+        default: 'isus203'
+        type: string
       FIRMWARE_URL:
-        description: 'Stock ROM Link / Google Drive'
+        description: 'MediaTek (MTK) ZIP on Google Drive; downloaded with gdown'
         required: true
-        default: ''
+        type: string
       VENDOR_NAME:
-        description: 'Device manufacturer (Fallback)'
-        required: true
+        description: 'Manufacturer fallback when build.prop is missing'
+        required: false
         default: ''
+        type: string
       CODE_NAME:
-        description: 'Code name (Fallback)'
-        required: true
+        description: 'Actual MTK device codename override (e.g. LJ9); optional'
+        required: false
         default: ''
+        type: string
       GENERATE_VENDOR:
-        description: 'Create Vendor Tree'
-        required: true
-        default: 'false'
+        description: 'Generate and publish vendor tree to GitLab'
         type: boolean
+        default: false
+      VENDOR_MISSING_BLOBS_POLICY:
+        description: 'Auto-generated blob entries missing from the actual dump: skip and report, or fail strict'
+        type: choice
+        options:
+          - skip
+          - strict
+        default: skip
       UPLOAD_LINEAGE_DT:
-        description: 'Upload LineageOS tree'
-        required: true
-        default: 'false'
+        description: 'Generate and publish LineageOS device tree to GitLab'
         type: boolean
+        default: false
       UPLOAD_TWRP_DT:
-        description: 'Upload TWRP tree'
-        required: true
-        default: 'false'
+        description: 'Generate and publish experimental TWRP tree to GitLab'
         type: boolean
+        default: false
+      UPLOAD_FULL_DUMP:
+        description: 'Publish MTK dump to GitLab (complete hybrid archive + browsable catalog available)'
+        type: boolean
+        default: true
+      DUMP_UPLOAD_MODE:
+        description: 'hybrid: full archive in Package Registry + browsing in one project; auto: single if small, otherwise hybrid'
+        type: choice
+        options:
+          - hybrid
+          - auto
+          - single
+          - split
+        default: hybrid
+      SEPOLICY_MODE:
+        description: 'SELinux mode: versioned API, current macros, or disabled'
+        type: choice
+        options:
+          - 'prebuilt'
+          - 'current'
+          - 'disabled'
+        default: 'prebuilt'
+      SEPOLICY_BRANCH:
+        description: 'LineageOS android_system_sepolicy branch'
+        type: string
+        default: 'lineage-23.2'
+
+concurrency:
+  group: dumper-gitlab-${{ github.repository }}
+  cancel-in-progress: false
 
 jobs:
   dump:
-    name: Auto Firmware Dumper
+    name: MediaTek (MTK) dump, decompile and publish
+    # Same repository-owner protection as the existing workflows.
     if: github.event.repository.owner.id == github.event.sender.id
     runs-on: ubuntu-24.04
-    env:
-      GITHUB_TOKEN: ${{ secrets.GTOKEN }}
-      TWT: ${{ github.event.inputs.UPLOAD_TWRP_DT }}
-      LOT: ${{ github.event.inputs.UPLOAD_LINEAGE_DT }}
-      GVT: ${{ github.event.inputs.GENERATE_VENDOR }}
-      FUR: ${{ github.event.inputs.FIRMWARE_URL }}
-      VENDOR: ${{ github.event.inputs.VENDOR_NAME }}
-      CODE: ${{ github.event.inputs.CODE_NAME }}
-      UN: ${{ github.event.inputs.USER_NAME }}
-      UEM: ${{ github.event.inputs.USER_EMAIL }}
+    timeout-minutes: 355
     permissions:
-      contents: write
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      FIRMWARE_URL: ${{ inputs.FIRMWARE_URL }}
+      USER_NAME: ${{ inputs.USER_NAME }}
+      # Never use the account's personal email. For GitLab attribution,
+      # set GITLAB_COMMIT_EMAIL to the private commit email from GitLab profile.
+      GIT_AUTHOR_EMAIL: ${{ vars.GITLAB_COMMIT_EMAIL || '41898282+github-actions[bot]@users.noreply.github.com' }}
+      GIT_COMMITTER_EMAIL: ${{ vars.GITLAB_COMMIT_EMAIL || '41898282+github-actions[bot]@users.noreply.github.com' }}
+      PUBLISH_PROVIDER: gitlab
+      PUSH_PAUSE_SECONDS: ${{ vars.DUMP_PUSH_PAUSE_SECONDS || '10' }}
+      VENDOR_FALLBACK: ${{ inputs.VENDOR_NAME }}
+      CODE_FALLBACK: ${{ inputs.CODE_NAME }}
+      SEPOLICY_MODE: ${{ inputs.SEPOLICY_MODE }}
+      SEPOLICY_BRANCH: ${{ inputs.SEPOLICY_BRANCH }}
+      GENERATE_VENDOR: ${{ inputs.GENERATE_VENDOR }}
+      VENDOR_MISSING_BLOBS_POLICY: ${{ inputs.VENDOR_MISSING_BLOBS_POLICY }}
+      UPLOAD_LINEAGE_DT: ${{ inputs.UPLOAD_LINEAGE_DT }}
+      UPLOAD_TWRP_DT: ${{ inputs.UPLOAD_TWRP_DT }}
+      UPLOAD_FULL_DUMP: ${{ inputs.UPLOAD_FULL_DUMP }}
+      DUMP_UPLOAD_MODE: ${{ inputs.DUMP_UPLOAD_MODE }}
+      # Hybrid catalog: copy only small original files to the Git tree.
+      GITLAB_HYBRID_REAL_FILE_LIMIT_KIB: ${{ vars.GITLAB_HYBRID_REAL_FILE_LIMIT_KIB || '128' }}
+      GITLAB_HYBRID_GIT_BUDGET_MIB: ${{ vars.GITLAB_HYBRID_GIT_BUDGET_MIB || '256' }}
+      # Leave at least 2 GiB of headroom per project for LFS/Git overhead.
+      GITLAB_DUMP_PART_BUDGET_GIB: ${{ vars.GITLAB_DUMP_PART_BUDGET_GIB || '7.5' }}
+      GITLAB_DUMP_SINGLE_BUDGET_GIB: ${{ vars.GITLAB_DUMP_SINGLE_BUDGET_GIB || '8.0' }}
+      # Override these URLs/refs in Settings > Secrets and variables > Actions > Variables.
+      DUMPRX_REPO: ${{ vars.DUMPRX_REPO || 'https://github.com/xz529/DumprX.git' }}
+      DUMPRX_REF: ${{ vars.DUMPRX_REF || '' }}
+      AOSPDTGEN_REPO: ${{ vars.AOSPDTGEN_REPO || 'https://github.com/isus203/aospdtgen_mtk.git' }}
+      AOSPDTGEN_REF: ${{ vars.AOSPDTGEN_REF || '' }}
+      SEPOLICY_DECOMPILER_REPO: ${{ vars.SEPOLICY_DECOMPILER_REPO || 'https://github.com/isus203/SELinux-CIL-Decompiler.git' }}
+      SEPOLICY_DECOMPILER_REF: ${{ vars.SEPOLICY_DECOMPILER_REF || '' }}
+      TWRPDTGEN_REPO: ${{ vars.TWRPDTGEN_REPO || 'https://github.com/twrpdtgen/twrpdtgen.git' }}
+      TWRPDTGEN_REF: ${{ vars.TWRPDTGEN_REF || '' }}
+      EXTRACT_TOOLS_REF: ${{ vars.EXTRACT_TOOLS_REF || 'lineage-22.1' }}
     steps:
-    - uses: actions/checkout@v4
-    - uses: rokibhasansagar/slimhub_actions@main
-    - uses: sersoft-gmbh/setup-gh-cli-action@v2
-      with:
-        version: stable
-          
-    - name: Set Swap Space
-      uses: pierotofy/set-swap-space@master
-      with:
-        swap-size-gb: 12
+      - name: WARNING - MediaTek (MTK) devices only
+        run: |
+          echo '::warning title=MTK firmware only::This workflow is intended for MediaTek (MTK) devices only. Do not use it for Qualcomm, Exynos, Unisoc or other SoCs.'
+          {
+            echo '## ⚠️ MediaTek (MTK) devices only'
+            echo 'This workflow is configured for MediaTek (MTK) firmware. Other chipsets are not supported or validated by this workflow.'
+            echo ''
+          } >> "$GITHUB_STEP_SUMMARY"
 
-    - name: Clone and Setup DumprX
-      run: |
-        git clone https://github.com/DumprX/DumprX
-        cd DumprX
-        sudo chmod +x *.sh
-        bash setup.sh
-        sed -i 's/uvx aospdtgen/uvx aospdtgen==1.2.0/g' dumper.sh
-        pip3 install twrpdtgen
-      
-    - name: Install UV
-      run: curl -LsSf https://astral.sh/uv/install.sh | sh
-        
-    - name: Update Packages
-      run: |
-        sudo apt update
-        sudo apt -y upgrade
-        sudo apt -y install cpio aria2 git python3 neofetch tar gzip p7zip-full python3-pip lz4 erofs-utils f2fs-tools libvixl-dev m4 checkpolicy git-lfs
-        pip install gdown
+      - name: Check out workflow repository
+        uses: actions/checkout@v4
 
-    - name: Setup GithubCLI
-      run: |
-        type -p curl >/dev/null || (sudo apt update && sudo apt install curl -y)
-        curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg \
-        && sudo chmod go+r /usr/share/keyrings/githubcli-archive-keyring.gpg \
-        && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null \
-        && sudo apt update \
-        && sudo apt install gh -y
-        
-    - name: Authorize Git And GitHub CLI
-      run: |
-        git config --global user.name "${{ env.UN }}"
-        git config --global user.email "${{ env.UEM }}"
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
 
-        # Оптимизация сети
-        git config --global http.postBuffer 6221225472
-        git config --global core.compression 1
-        git config --global http.lowSpeedLimit 0
-        git config --global http.lowSpeedTime 999999
-        
-        # Настройка лимитов памяти для упаковки объектов
-        git config --global pack.windowMemory "512m"
-        git config --global pack.packSizeLimit "512m"
-        git config --global pack.threads "1"
+      - name: Install host prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends \
+            aria2 build-essential bison cpio curl detox erofs-utils f2fs-tools \
+            flex git git-lfs gzip jq liblz4-tool lz4 m4 p7zip-full \
+            python3-venv rsync tar unzip wget xz-utils zstd
+          git lfs install --skip-repo
+          python -m pip install --upgrade gdown
 
-        # Принудительно устанавливаем URL с токеном
-        git remote set-url origin https://x-access-token:${{ secrets.GTOKEN }}@github.com/${{ github.repository }}.git
+      - name: Free unused SDK disk space
+        run: |
+          set -euo pipefail
+          # Firmware extraction needs disk space; this workflow does not build
+          # Android apps, .NET programs, or PowerShell projects.
+          for unused in /usr/share/dotnet /opt/ghc /usr/local/share/powershell /usr/local/lib/android/sdk; do
+            if [[ -d "$unused" ]]; then sudo rm -rf "$unused"; fi
+          done
+          docker system prune --all --force >/dev/null 2>&1 || true
+          df -h "$GITHUB_WORKSPACE"
 
-        git gc --prune=now --aggressive
-        unset GITHUB_TOKEN
-        
-        gh auth login --with-token <<< "${{ secrets.GTOKEN }}"
-      working-directory: ${{ github.workspace }}
-  
-    - name: Install firmware 
-      run: |
-        cd DumprX
-        gdown "${{ env.FUR }}" -O firmware.zip
-      working-directory: ${{ github.workspace }}
-        
-    - name: Create Dump
-      run: |
-        cd DumprX
-        bash dumper.sh ./firmware.zip
-        sudo chown -R $USER:$USER out
-        sudo chmod -R 755 out
-      working-directory: ${{ github.workspace }}
+      - name: Clone and set up DumprX
+        run: |
+          set -euo pipefail
+          args=(--depth 1)
+          if [[ -n "$DUMPRX_REF" ]]; then args+=(--branch "$DUMPRX_REF"); fi
+          git clone "${args[@]}" "$DUMPRX_REPO" DumprX
+          cd DumprX
+          test -f dumper.sh && test -f setup.sh
+          printf 'DumprX commit: %s\n' "$(git rev-parse HEAD)"
+          bash setup.sh
 
-    - name: Extract Device Info
-      run: |
-        sudo chown -R $USER:$USER DumprX/out/
-        cd DumprX/out
-        
-        # Ищем build.prop рекурсивно по всем важным разделам
-        ALL_PROPS=$(find . -name "build*.prop")
+      - name: Clone SELinux decompiler from repository
+        if: env.SEPOLICY_MODE != 'disabled'
+        run: |
+          set -euo pipefail
+          dest="$GITHUB_WORKSPACE/work/selinux-decompiler"
+          mkdir -p "$GITHUB_WORKSPACE/work"
+          args=(--depth 1)
+          if [[ -n "$SEPOLICY_DECOMPILER_REF" ]]; then args+=(--branch "$SEPOLICY_DECOMPILER_REF"); fi
+          git clone "${args[@]}" "$SEPOLICY_DECOMPILER_REPO" "$dest"
+          if [[ ! -f "$dest/decompile.sh" ]]; then
+            echo '::error::The selected SELinux repository/ref has no decompile.sh.'
+            echo '::error::Publish the decompile.sh and its supporting sources from sepolicy.zip to that remote repo/branch, or set SEPOLICY_DECOMPILER_REPO and SEPOLICY_DECOMPILER_REF to a published updated repository. Set SEPOLICY_MODE=disabled to skip.'
+            exit 1
+          fi
+          test -f "$dest/decompile_cil.py" || { echo '::error::Missing decompile_cil.py'; exit 1; }
+          bash -n "$dest/decompile.sh"
+          printf 'SELinux decompiler commit: %s\n' "$(git -C "$dest" rev-parse HEAD)"
 
-        # 1. Извлекаем BRAND
-        brand=$(grep -oP "^ro\.product\.(system\.|vendor\.|odm\.|product\.)?brand=\K.*" -hs $ALL_PROPS | head -1 | tr -d '\r')
-        [[ -z "$brand" ]] && brand=$(grep -m1 -oP "^ro\.product\.manufacturer=\K.*" -hs $ALL_PROPS | head -1 | tr -d '\r')
-        
-        # 2. Извлекаем CODENAME (Игнорируем заглушки FULL-64 / generic)
-        codename=$(grep -oP "^ro\.product\.(system\.|vendor\.|odm\.|product\.)?device=\K.*" -hs $ALL_PROPS | grep -vE -i "full|generic|mt[0-9]|base" | head -1 | tr -d '\r')
-        [[ -z "$codename" ]] && codename=$(grep -oP "^ro\.product\.(system\.|vendor\.|odm\.|product\.)?model=\K.*" -hs $ALL_PROPS | grep -vE -i "full|generic|mt[0-9]|base" | head -1 | tr -d '\r')
-        
-        # Фолбэк, если из-за фильтров выше ничего не нашлось
-        [[ -z "$codename" ]] && codename=$(grep -oP "^ro\.product\.(system\.|vendor\.|odm\.|product\.)?device=\K.*" -hs $ALL_PROPS | head -1 | tr -d '\r')
+      - name: Download firmware.zip with gdown and unpack using DumprX
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/DumprX"
+          [[ -n "$FIRMWARE_URL" ]] || { echo '::error::FIRMWARE_URL is empty'; exit 1; }
+          # Requested Google Drive download path (not DumprX URL downloader).
+          gdown "$FIRMWARE_URL" -O firmware.zip
+          [[ -s firmware.zip ]] || { echo '::error::gdown did not create firmware.zip'; exit 1; }
+          echo "Downloaded firmware size: $(du -h firmware.zip | cut -f1)"
+          bash dumper.sh ./firmware.zip
+          [[ -d out ]] || { echo '::error::DumprX/out was not created'; exit 1; }
+          # Avoid keeping the original multi-GiB ZIP while generating Git LFS
+          # objects for several independent GitLab projects.
+          rm -f -- firmware.zip
+          df -h "$GITHUB_WORKSPACE"
+          if ! find out -type f -name build.prop -print -quit | grep -q .; then
+            echo '::error::No build.prop found in extracted firmware'
+            exit 1
+          fi
+          sudo chown -R "$(id -u):$(id -g)" out
+          # A ~14 GB downloaded ZIP otherwise competes with the extracted dump
+          # and the GitHub Release archive for the runner's limited disk space.
+          rm -f -- firmware.zip
+          df -h "$GITHUB_WORKSPACE"
 
-        # 3. Извлекаем VERSION
-        version=$(grep -oP "^ro\.build\.version\.release=\K.*" -hs $ALL_PROPS | head -1 | tr -d '\r')
-        [[ -z "$version" ]] && version=$(grep -oP "^ro\.build\.version\.release_or_codename=\K.*" -hs $ALL_PROPS | head -1 | tr -d '\r')
+      - name: Read device metadata
+        run: |
+          set -euo pipefail
+          dump="$GITHUB_WORKSPACE/DumprX/out"
+          read_prop() {
+            local key="$1" file
+            for file in \
+              "$dump/system/system/build.prop" "$dump/system/build.prop" \
+              "$dump/vendor/build.prop" "$dump/vendor/etc/build.prop" \
+              "$dump/product/build.prop" "$dump/system_ext/build.prop"; do
+              if [[ -f "$file" ]]; then
+                local value
+                value="$(awk -v key="$key" 'index($0,key"=")==1 {sub(/^[^=]*=/,""); print; exit}' "$file")"
+                if [[ -n "$value" ]]; then printf '%s' "$value"; return 0; fi
+              fi
+            done
+            return 0
+          }
+          brand="$(read_prop ro.product.manufacturer)"
+          [[ -n "$brand" ]] || brand="$(read_prop ro.product.brand)"
+          [[ -n "$brand" ]] || brand="$VENDOR_FALLBACK"
+          # Generic MTK system images often identify as mssi_*; prefer the
+          # actual device from the vendor partition or explicit CODE_NAME.
+          codename="$CODE_FALLBACK"
+          [[ -n "$codename" ]] || codename="$(read_prop ro.product.vendor.device)"
+          [[ -n "$codename" ]] || codename="$(read_prop ro.product.odm.device)"
+          [[ -n "$codename" ]] || codename="$(read_prop ro.product.device)"
+          [[ -n "$codename" ]] || codename="$(read_prop ro.build.product)"
+          version="$(read_prop ro.build.version.release)"
+          [[ -n "$version" ]] || version="unknown"
+          branch="$(read_prop ro.vendor.build.id)"
+          [[ -n "$branch" ]] || branch="$(read_prop ro.build.id)"
+          [[ -n "$branch" ]] || branch="main"
 
-        # 4. Извлекаем SDK_VER
-        sdk_ver=$(grep -oP "^ro\.build\.version\.sdk=\K.*" -hs $ALL_PROPS | head -1 | tr -d '\r')
-        [[ -z "$sdk_ver" ]] && sdk_ver="33"
+          brand="$(printf '%s' "$brand" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_-]+/_/g; s/^_+|_+$//g' | cut -c1-48)"
+          codename="$(printf '%s' "$codename" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_-]+/_/g; s/^_+|_+$//g' | cut -c1-48)"
+          branch="$(printf '%s' "$branch" | sed -E 's/[^[:alnum:]_.-]+/_/g; s/\.\./_/g; s/^[^[:alnum:]]+//; s/[.]+$//; s/\.lock$//' | cut -c1-80)"
+          [[ -n "$branch" ]] || branch=main
+          [[ -n "$brand" && -n "$codename" ]] || {
+            echo 'Cannot determine manufacturer/codename: provide VENDOR_NAME and CODE_NAME'
+            exit 1
+          }
+          {
+            echo "BRAND=$brand"
+            echo "CODENAME=$codename"
+            echo "ANDROID_VERSION=$version"
+            echo "DUMP_BRANCH=$branch"
+          } >> "$GITHUB_ENV"
+          printf 'Manufacturer: %s\nCodename: %s\nAndroid: %s\nGitLab branch: %s\n' \
+            "$brand" "$codename" "$version" "$branch"
 
-        # Извлекаем BRANCH
-        branch=$(grep -oP "^ro\.vendor\.build\.id=\K.*" -hs $ALL_PROPS | head -1 | tr -d '\r')
-        [[ -z "$branch" ]] && branch=$(grep -oP "^ro\.build\.id=\K.*" -hs $ALL_PROPS | head -1 | tr -d '\r')
+      - name: Cache SEPolicy compilers and platform sources
+        if: env.SEPOLICY_MODE != 'disabled'
+        uses: actions/cache@v4
+        with:
+          path: |
+            work/selinux-decompiler/.cache
+            work/selinux-decompiler/out/host/linux-x86/bin
+            work/selinux-decompiler/system/sepolicy
+          key: sepolicy-${{ runner.os }}-${{ runner.arch }}-${{ inputs.SEPOLICY_BRANCH }}-v2
 
-        # ================= STRIP & CLEAN LOGIC =================
-        # 1. Бренд всегда в нижний регистр и убираем мусор
-        brand=$(echo "$brand" | tr '[:upper:]' '[:lower:]' | tr -cd '[:alnum:]_')
-        
-        # 2. Кодовое имя в нижний регистр для безопасной обработки
-        codename=$(echo "$codename" | tr '[:upper:]' '[:lower:]')
-        # Отсекаем префикс бренда, если строка начинается с него (например: tecno-le7n -> -le7n)
-        codename=${codename#"$brand"}
-        # Оставляем ТОЛЬКО чистые буквы и цифры (удаляет дефисы, подчёркивания и пробелы: -le7n -> le7n)
-        codename=$(echo "$codename" | tr -cd '[:alnum:]')
-        
-        branch=$(echo "$branch" | tr -d '[:space:]' | tr '-' '_')
-        # =======================================================
-        
-        # Применяем кастомные значения из инпутов, если автоматика не отработала
-        [[ -z "$brand" ]] && brand="${{ github.event.inputs.VENDOR_NAME }}"
-        [[ -z "$codename" ]] && codename="${{ github.event.inputs.CODE_NAME }}"
-        [[ -z "$branch" ]] && branch="main"
-        
-        # Жесткий фолбэк на самый крайний случай
-        [[ -z "$brand" ]] && brand="tecno"
-        [[ -z "$codename" ]] && codename="le7n"
-        
-        echo "========================================"
-        echo "BRAND       : $brand"
-        echo "CODENAME    : $codename"
-        echo "VERSION     : $version"
-        echo "SDK LEVEL   : $sdk_ver"
-        echo "BRANCH      : $branch"
-        echo "========================================"
+      - name: Decompile SELinux policy
+        if: env.SEPOLICY_MODE != 'disabled'
+        run: |
+          set -euo pipefail
+          decompiler="$GITHUB_WORKSPACE/work/selinux-decompiler"
+          args=(
+            -d "$GITHUB_WORKSPACE/DumprX/out"
+            -o "$GITHUB_WORKSPACE/DumprX/out/selinux/decompiled"
+            -b "$SEPOLICY_BRANCH"
+          )
+          if [[ "$SEPOLICY_MODE" == 'current' ]]; then args+=(--current); fi
+          # decompile.sh reads the entire dump and resolves the proper policy
+          # versions for system, system_ext, product, and vendor. ODM is warned
+          # about, not falsely claimed as fully decompiled.
+          bash "$decompiler/decompile.sh" "${args[@]}"
+          test -n "$(find "$GITHUB_WORKSPACE/DumprX/out/selinux/decompiled" -type f -print -quit)"
+          printf '\n## SELinux decompilation\n\n' >> "$GITHUB_WORKSPACE/DumprX/out/README.md"
+          printf 'Generated using DumprX SEPolicy `decompile.sh`, branch `%s`.\n' \
+            "$SEPOLICY_BRANCH" >> "$GITHUB_WORKSPACE/DumprX/out/README.md"
+          printf 'Readable policies: `selinux/decompiled/` (system, system_ext, product, vendor when present).\n' \
+            >> "$GITHUB_WORKSPACE/DumprX/out/README.md"
 
-        echo "$codename" > ${{ github.workspace }}/codename.txt
-        echo "$brand" > ${{ github.workspace }}/brand.txt
-        echo "$version" > ${{ github.workspace }}/version.txt
-        echo "$sdk_ver" > ${{ github.workspace }}/sdk_ver.txt
-        echo "$branch" > ${{ github.workspace }}/branch.txt
-        
-        # Заносим переменные в GITHUB_ENV
-        echo "MANUFACTURER_NAME=$brand" >> $GITHUB_ENV
-        echo "VENDOR_NAME=$codename" >> $GITHUB_ENV
-        echo "BRANCH=$branch" >> $GITHUB_ENV
+      - name: Upload decompiled SEPolicy as a standalone artifact
+        if: env.SEPOLICY_MODE != 'disabled'
+        uses: actions/upload-artifact@v4
+        with:
+          name: decompiled-sepolicy-${{ github.run_id }}
+          path: DumprX/out/selinux/decompiled/
+          if-no-files-found: error
+          retention-days: 14
 
-    # - name: Fix Legacy Tree if Needed
-    #   run: |
-    #     SDK_VER=$(cat ${{ github.workspace }}/sdk_ver.txt)
-    #     if [ "$JW_VER" -le "32" ] || [ "$SDK_VER" -le "32" ]; then
-    #       echo "⚠️ Обнаружена старая версия Android (SDK $SDK_VER), но dumper.sh использовал новый флагманский aospdtgen."
-    #       echo "🔄 Пересобираем дерево в классическом формате..."
-          
-    #       # Очищаем дерево нового образца, которое наплодил dumper.sh
-    #       rm -rf DumprX/out/aosp-device-tree DumprX/out/device 2>/dev/null || true
-          
-    #       # Откатываем генератор на legacy-версию
-    #       pip3 install "aospdtgen<3.0.0" --force-reinstall
-          
-    #       # Генерируем классическое дерево. Для старых версий используем флаг -o
-    #       python3 -m aospdtgen DumprX/out/ -o DumprX/out/aosp-device-tree/
-    #     else
-    #       echo "✅ Современная версия Android (SDK $SDK_VER). Дерево от dumper.sh подходит идеально."
-    #     fi
-    #   working-directory: ${{ github.workspace }}
-
-    - name: Collect SELinux Files & Decompile
-      run: |
-        mkdir -p DumprX/out/selinux/system
-        mkdir -p DumprX/out/selinux/vendor
-        mkdir -p DumprX/out/selinux/product
-        mkdir -p DumprX/out/selinux/system_ext
-        mkdir -p DumprX/out/selinux/odm
-        
-        mkdir -p DumprX/out/selinux/decompiled_system
-        mkdir -p DumprX/out/selinux/decompiled_vendor
-        mkdir -p DumprX/out/selinux/decompiled_product
-        mkdir -p DumprX/out/selinux/decompiled_system_ext
-        mkdir -p DumprX/out/selinux/decompiled_odm
-        
-        rm -rf sepolicy_work && mkdir -p sepolicy_work
-        
-        echo "=== Копирование папок SELinux и build.prop ==="
-        
-        copy_selinux_dir() {
-          local src_dir="$1"
-          local dest_name="$2"
-          
-          if [ -d "$src_dir" ]; then
-            echo "Найдена папка для $dest_name -> $src_dir"
-            cp -r "$src_dir"/* DumprX/out/selinux/$dest_name/ 2>/dev/null || true
-            
-            mkdir -p "sepolicy_work/${dest_name}/etc/selinux"
-            cp -r "$src_dir"/* "sepolicy_work/${dest_name}/etc/selinux/" 2>/dev/null || true
-            
-            local partition_root=$(echo "$src_dir" | sed 's|/etc/selinux||')
-            if [ -f "${partition_root}/build.prop" ]; then
-              mkdir -p "sepolicy_work/${dest_name}"
-              cp "${partition_root}/build.prop" "sepolicy_work/${dest_name}/build.prop"
-              mkdir -p "sepolicy_work/${dest_name}/${dest_name}"
-              cp "${partition_root}/build.prop" "sepolicy_work/${dest_name}/${dest_name}/build.prop" 2>/dev/null || true
-            elif [ -f "DumprX/out/${dest_name}/build.prop" ]; then
-              mkdir -p "sepolicy_work/${dest_name}"
-              cp "DumprX/out/${dest_name}/build.prop" "sepolicy_work/${dest_name}/build.prop"
+      - name: Clean broken symlinks and add dump metadata
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/DumprX/out"
+          # Only dangling symlinks are removed. Existing firmware files remain.
+          find . -type l ! -exec test -e {} \; -print -delete
+          if [[ ! -f README.md ]]; then printf '# Firmware dump\n' > README.md; fi
+          {
+            printf '\n> **WARNING:** This dump workflow targets **MediaTek (MTK)** devices only. Other chipsets are not supported or validated.\n'
+            printf '\n## Dump metadata\n'
+            printf -- '- Manufacturer: `%s`\n' "$BRAND"
+            printf -- '- Device: `%s`\n' "$CODENAME"
+            printf -- '- Android release: `%s`\n' "$ANDROID_VERSION"
+            printf -- '- DumprX source: `%s`\n' "$DUMPRX_REPO"
+          printf -- '- SELinux source: `%s`\n' "$SEPOLICY_DECOMPILER_REPO"
+            if [[ "$SEPOLICY_MODE" != 'disabled' ]]; then
+              printf -- '- SELinux: processed with `decompile.sh`\n'
+            else
+              printf -- '- SELinux: decompilation disabled for this run\n'
             fi
-          fi
-        }
+          } >> README.md
 
-        copy_selinux_dir "DumprX/out/system/etc/selinux" "system"
-        copy_selinux_dir "DumprX/out/system/system/etc/selinux" "system"
-        copy_selinux_dir "DumprX/out/vendor/etc/selinux" "vendor"
-        copy_selinux_dir "DumprX/out/product/etc/selinux" "product"
-        copy_selinux_dir "DumprX/out/system_ext/etc/selinux" "system_ext"
-        copy_selinux_dir "DumprX/out/odm/etc/selinux" "odm"
+      - name: Generate LineageOS tree (when requested)
+        if: env.GENERATE_VENDOR == 'true' || env.UPLOAD_LINEAGE_DT == 'true'
+        run: |
+          set -euo pipefail
+          # Clone the Python package source, never install an unrelated PyPI build.
+          src="$GITHUB_WORKSPACE/work/aospdtgen"
+          mkdir -p "$GITHUB_WORKSPACE/work"
+          args=(--depth 1)
+          if [[ -n "$AOSPDTGEN_REF" ]]; then args+=(--branch "$AOSPDTGEN_REF"); fi
+          git clone "${args[@]}" "$AOSPDTGEN_REPO" "$src"
+          test -f "$src/pyproject.toml" || { echo 'Missing aospdtgen pyproject.toml'; exit 1; }
+          python -m pip install "$src"
+          python -m aospdtgen --help >/dev/null
+          printf 'aospdtgen commit: %s\n' "$(git -C "$src" rev-parse HEAD)"
+          mkdir -p "$GITHUB_WORKSPACE/generated/lineage" \
+                   "$GITHUB_WORKSPACE/generated/android/device"
+          # This MTK fork supports explicit real device/vendor overrides.
+          # Example: LJ9 instead of mssi_64_64only_cn_armv82.
+          gen_args=(-o "$GITHUB_WORKSPACE/generated/lineage")
+          [[ -n "$CODE_FALLBACK" ]] && gen_args+=(--codename "$CODE_FALLBACK")
+          [[ -n "$VENDOR_FALLBACK" ]] && gen_args+=(--vendor "$VENDOR_FALLBACK")
+          python -m aospdtgen "${gen_args[@]}" "$GITHUB_WORKSPACE/DumprX/out"
+          # New aospdtgen generates extract-files.py; older releases use .sh.
+          # Some device trees have no proprietary-files list; BoardConfig.mk
+          # is a more reliable marker of a successfully generated tree.
+          test -f "$GITHUB_WORKSPACE/generated/lineage/BoardConfig.mk" || {
+            echo 'aospdtgen produced no BoardConfig.mk'; exit 1;
+          }
+          # aospdtgen may use a generic system device name for the output
+          # directory (mssi_64_64only_cn_armv82), while its generated extractor
+          # explicitly targets the actual device (e.g. device/tecno/LJ9).
+          # ExtractUtilsModule(device, vendor) is authoritative here.
+          python - <<'PY_TREE'
+          import ast
+          import os
+          import re
+          import shutil
+          from pathlib import Path
 
-        copy_selinux_dir "DumprX/out/vendor/odm/etc/selinux" "odm"
+          workspace = Path(os.environ['GITHUB_WORKSPACE'])
+          src = workspace / 'generated/lineage'
+          android = workspace / 'generated/android'
+          extractor = src / 'extract-files.py'
+          vendor_requested = os.environ.get('GENERATE_VENDOR') == 'true'
 
-        cd sepolicy_work
-        if [ -d "system/etc/selinux" ]; then
-          mkdir -p system/system/etc
-          cp -r system/etc/selinux system/system/etc/ 2>/dev/null || true
-          if [ -f "system/build.prop" ]; then
-            cp "system/build.prop" "system/system/build.prop" 2>/dev/null || true
-          fi
-        fi
-        
-        cd ..
+          brand = os.environ['BRAND']
+          device = os.environ['CODENAME']
+          if extractor.is_file():
+              source = extractor.read_text(encoding='utf-8')
+              tree = ast.parse(source, filename=str(extractor))
+              constants = {}
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
+                      for target in node.targets:
+                          if isinstance(target, ast.Name):
+                              constants[target.id] = node.value.value
 
-        rm -rf SELinux-CIL-Decompiler
-        git clone --depth 1 https://github.com/isus203/SELinux-CIL-Decompiler.git SELinux-CIL-Decompiler
+              def string_value(node):
+                  if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                      return node.value
+                  if isinstance(node, ast.Name):
+                      value = constants.get(node.id)
+                      return value if isinstance(value, str) else None
+                  return None
 
-        if [ -f "SELinux-CIL-Decompiler/decompile_cil.py" ]; then
-          cd SELinux-CIL-Decompiler/system/sepolicy/api/
-          if [ ! -d "202404" ]; then
-            if [ -d "34.0" ]; then
-              cp -r "34.0" "202404"
-            elif [ -d "202504" ]; then
-              cp -r "202504" "202404"
+              modules = []
+              for node in ast.walk(tree):
+                  if not isinstance(node, ast.Call):
+                      continue
+                  name = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, 'attr', None)
+                  if name != 'ExtractUtilsModule':
+                      continue
+                  args = [string_value(arg) for arg in node.args]
+                  kwargs = {k.arg: string_value(k.value) for k in node.keywords if k.arg}
+                  mod_device = args[0] if len(args) > 0 else kwargs.get('device') or kwargs.get('device_name')
+                  mod_vendor = args[1] if len(args) > 1 else kwargs.get('vendor')
+                  if mod_device and mod_vendor:
+                      modules.append((mod_vendor, mod_device))
+              modules = list(dict.fromkeys(modules))
+              if len(modules) != 1:
+                  if vendor_requested:
+                      raise SystemExit(
+                          f'::error::Cannot resolve a unique ExtractUtilsModule(device,vendor) in {extractor}: {modules}. '
+                          'Set CODE_NAME and use an aospdtgen version with a valid extract-files.py.'
+                      )
+                  print(f'::warning::Cannot resolve ExtractUtilsModule; using metadata {brand}/{device}')
+              else:
+                  brand, device = modules[0]
+          elif vendor_requested:
+              raise SystemExit('::error::aospdtgen generated no extract-files.py, cannot extract vendor blobs')
+
+          valid = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z')
+          for name, value in [('vendor', brand), ('device', device)]:
+              if not valid.fullmatch(value) or value in ('.', '..'):
+                  raise SystemExit(f'::error::Unsafe generated {name} identifier: {value!r}')
+
+          target = android / 'device' / brand / device
+          target.mkdir(parents=True, exist_ok=True)
+          shutil.copytree(src, target, dirs_exist_ok=True, symlinks=True)
+          if vendor_requested and not (target / 'proprietary-files.txt').is_file():
+              available = sorted(p.name for p in target.glob('*proprietary*'))
+              raise SystemExit(
+                  f'::error::Missing {target}/proprietary-files.txt; extractor expects this file. '
+                  f'Generated candidates: {available}. Check aospdtgen output before vendor extraction.'
+              )
+          if (brand, device) != (os.environ['BRAND'], os.environ['CODENAME']):
+              print(f'::warning::System build.prop reported {os.environ["BRAND"]}/{os.environ["CODENAME"]}, '
+                    f'but aospdtgen extractor targets {brand}/{device}; using extractor identity')
+          with Path(os.environ['GITHUB_ENV']).open('a', encoding='utf-8') as env:
+              env.write(f'TREE_BRAND={brand}\nTREE_CODENAME={device}\n')
+          with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8') as summary:
+              summary.write(f'- Generated device tree: `device/{brand}/{device}`\n')
+          print('Device tree:', target)
+          print('Proprietary-files present:', (target / 'proprietary-files.txt').exists())
+          PY_TREE
+
+      - name: Extract vendor tree and generate build files (when requested)
+        if: env.GENERATE_VENDOR == 'true'
+        run: |
+          set -euo pipefail
+          android="$GITHUB_WORKSPACE/generated/android"
+          dump="$GITHUB_WORKSPACE/DumprX/out"
+          log="$GITHUB_WORKSPACE/vendor-extraction.log"
+          mkdir -p "$android/tools" "$android/prebuilts"
+          git clone --depth 1 --branch "$EXTRACT_TOOLS_REF" \
+            https://github.com/LineageOS/android_tools_extract-utils.git \
+            "$android/tools/extract-utils"
+          git clone --depth 1 --branch "$EXTRACT_TOOLS_REF" \
+            https://github.com/LineageOS/android_prebuilts_extract-tools.git \
+            "$android/prebuilts/extract-tools"
+
+          # Respect the exact device/vendor used by the generated extractor.
+          tree_brand="${TREE_BRAND:-$BRAND}"
+          tree_codename="${TREE_CODENAME:-$CODENAME}"
+          tree_dir="$android/device/$tree_brand/$tree_codename"
+          vendor_dir="$android/vendor/$tree_brand/$tree_codename"
+          [[ -d "$tree_dir" ]] || { echo "::error::Device tree missing: $tree_dir"; exit 1; }
+          [[ -s "$tree_dir/proprietary-files.txt" ]] || {
+            echo "::error::Device tree has no populated proprietary-files.txt: $tree_dir"
+            exit 1
+          }
+
+          cd "$tree_dir"
+          echo "Vendor extraction: device=$tree_brand/$tree_codename" | tee "$log"
+          echo "Proprietary entries: $(grep -cEv '^[[:space:]]*(#|$)' proprietary-files.txt || true)" | tee -a "$log"
+          echo "Checking auto-generated proprietary file paths against firmware..." | tee -a "$log"
+          python3 - "$tree_dir/proprietary-files.txt" "$dump" "$GITHUB_WORKSPACE/vendor-preflight.json" "$VENDOR_MISSING_BLOBS_POLICY" <<'PY_VENDOR_PREFLIGHT'
+          #!/usr/bin/env python3
+          """Validate generated proprietary file list against the extracted firmware.
+
+          Only modifies the generated proprietary-files.txt, never the firmware.
+          """
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          if len(sys.argv) != 5:
+              raise SystemExit('usage: preflight.py LIST DUMP REPORT_JSON skip|strict')
+          list_path, dump_path, report_path = map(Path, sys.argv[1:4])
+          policy = sys.argv[4]
+          if policy not in ('skip', 'strict'):
+              raise SystemExit('::error::VENDOR_MISSING_BLOBS_POLICY must be skip or strict')
+          partitions = ('system', 'system_ext', 'product', 'vendor', 'odm', 'vendor_dlkm', 'odm_dlkm', 'system_dlkm', 'product_dlkm')
+          # These are subdirectories of /system, not independent Android partitions.
+          system_subdirs = {'etc', 'lib', 'lib64', 'bin', 'app', 'priv-app', 'framework', 'usr', 'fonts', 'media', 'xbin', 'overlay'}
+          original = list_path.read_text(encoding='utf-8')
+          backup = list_path.with_name('proprietary-files.generated-original.txt')
+          backup.write_text(original, encoding='utf-8')
+          pattern = re.compile(r'^(-?)([^;:|\s]+)(.*)$')
+
+          def parts(line):
+              stripped = line.strip()
+              if not stripped or stripped.startswith('#'):
+                  return None
+              return pattern.match(stripped)
+
+          def destination(src, extra):
+              dest_match = re.search(r':([^;|]+)', extra)
+              return dest_match.group(1) if dest_match else src
+
+          def is_file(src):
+              return (dump_path / src).is_file()
+
+          original_canonical_destinations = set()
+          for raw in original.splitlines():
+              match = parts(raw)
+              if match:
+                  src = match.group(2)
+                  if is_file(src):
+                      original_canonical_destinations.add(destination(src, match.group(3)))
+
+          entries, new_lines = 0, []
+          repaired, missing, ambiguous, duplicates = [], [], [], []
+          claimed_destinations = set(original_canonical_destinations)
+          for number, raw in enumerate(original.splitlines(keepends=True), 1):
+              match = parts(raw)
+              if not match:
+                  new_lines.append(raw)
+                  continue
+              prefix, src, extra = match.groups()
+              if src.startswith('/') or '\\' in src or '..' in Path(src).parts:
+                  raise SystemExit(f'::error::Suspicious proprietary source at line {number}: {src!r}')
+              entries += 1
+              if is_file(src):
+                  new_lines.append(raw)
+                  continue
+
+              root, sep, suffix = src.partition('/')
+              options = []  # (physical_src, logical_dst)
+              if root in system_subdirs:
+                  for part in partitions:
+                      logical = f'{part}/{src}'
+                      options.extend((candidate, logical) for candidate in (
+                          logical, f'{part}/{part}/{src}'
+                      ) if is_file(candidate))
+              elif root in partitions and sep:
+                  nested = f'{root}/{src}'
+                  if is_file(nested):
+                      options.append((nested, src))
+
+              # The implicit location of unqualified etc/lib64/... paths is /system.
+              # When multiple partitions contain same relative path, prefer /system.
+              # Otherwise relocate only with exactly one resolved location.
+              system_options = [option for option in options if option[1].startswith('system/')]
+              if root in system_subdirs and system_options:
+                  best = system_options[0]
+              elif len(options) == 1:
+                  best = options[0]
+              else:
+                  best = None
+
+              if best:
+                  physical, logical = best
+                  # When the source lives under an extra physical "system/" directory,
+                  # use :logical-path to keep its correct install location in /system.
+                  if ':' in extra:
+                      new_extra = extra
+                  elif physical != logical:
+                      new_extra = ':' + logical + extra
+                  else:
+                      new_extra = extra
+                  target = destination(logical, new_extra)
+                  if target in claimed_destinations:
+                      duplicates.append({'line': number, 'source': src, 'candidate': physical, 'destination': target})
+                      if policy == 'skip':
+                          new_lines.append(f'# GENERATED_BLOB_DUPLICATE: {raw.strip()}\n')
+                      else:
+                          new_lines.append(raw)
+                      continue
+                  claimed_destinations.add(target)
+                  replacement = prefix + physical + new_extra
+                  new_lines.append(raw.replace(raw.strip(), replacement, 1))
+                  repaired.append({'line': number, 'from': src, 'to': physical, 'install_as': target})
+                  continue
+              issue = {'line': number, 'source': src,
+                       'reason': 'ambiguous' if options else 'not_found',
+                       'candidates': [source for source, _ in options]}
+              if options:
+                  ambiguous.append(issue)
+              else:
+                  missing.append(issue)
+              if policy == 'skip':
+                  new_lines.append(f'# GENERATED_BLOB_UNAVAILABLE: {raw.strip()}\n')
+              else:
+                  new_lines.append(raw)
+
+          issues = missing + ambiguous
+          report = {
+              'input': str(list_path), 'dump': str(dump_path), 'policy': policy,
+              'entries': entries, 'repaired': repaired, 'missing': missing,
+              'ambiguous': ambiguous, 'duplicate_entries': duplicates,
+              'skipped_entries': len(issues) + len(duplicates) if policy == 'skip' else 0,
+              'firmware_files_modified': False,
+          }
+          report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+          list_path.write_text(''.join(new_lines), encoding='utf-8')
+          print(f'Vendor preflight: {entries} entries; repaired paths {len(repaired)}; '
+                f'unavailable {len(missing)}; ambiguous {len(ambiguous)}; '
+                f'duplicate entries {len(duplicates)}; policy={policy}')
+          for item in repaired[:60]:
+              print(f'REMAP line {item["line"]}: {item["from"]} => {item["to"]} '
+                    f'(install as {item["install_as"]})')
+          for issue in issues[:100]:
+              print(f'UNAVAILABLE line {issue["line"]}: {issue["source"]} ({issue["reason"]}) '
+                    + ','.join(issue['candidates']))
+          for issue in duplicates[:30]:
+              print(f'DUPLICATE line {issue["line"]}: {issue["source"]} => {issue["destination"]}')
+          if policy == 'strict' and (issues or duplicates):
+              raise SystemExit(f'::error::{len(issues)} missing/ambiguous blobs, '
+                               f'{len(duplicates)} duplicates; see vendor-preflight.json')
+          # Large mismatch likely means the dump layout or generator is broken.
+          if policy == 'skip' and entries and len(issues) > max(20, int(entries * 0.02)):
+              raise SystemExit(f'::error::{len(issues)} of {entries} proprietary entries are missing/ambiguous '
+                               '(>2% or >20 files). The dump or generator needs repair.')
+          PY_VENDOR_PREFLIGHT
+          python3 - "$GITHUB_WORKSPACE/vendor-preflight.json" "$GITHUB_STEP_SUMMARY" <<'PY_VENDOR_SUMMARY'
+          import json, sys
+          r=json.load(open(sys.argv[1], encoding="utf-8"))
+          with open(sys.argv[2], "a", encoding="utf-8") as f:
+              f.write("### Vendor extraction preflight\n")
+              f.write(f"- Entries: {r['entries']}; paths repaired: {len(r['repaired'])}; missing: {len(r['missing'])}; ambiguous: {len(r['ambiguous'])}\n")
+              f.write(f"- Missing blob policy: `{r['policy']}` (firmware dump unchanged)\n")
+          PY_VENDOR_SUMMARY
+          python3 - "$GITHUB_WORKSPACE/vendor-preflight.json" <<'PY_VENDOR_WARN'
+          import json, sys
+          r=json.load(open(sys.argv[1], encoding="utf-8"))
+          if r["skipped_entries"]:
+              print(f"::warning title=Vendor generator list corrected::{r['skipped_entries']} generated entries do not exist unambiguously in the available firmware; they were commented out in the generated proprietary-files.txt (NOT removed from firmware). Review vendor-preflight.json.")
+          PY_VENDOR_WARN
+          echo "Vendor preflight report: vendor-preflight.json" | tee -a "$log"
+          if [[ -f extract-files.py ]]; then
+            # LineageOS Python extract-utils may return exit status 0 even if
+            # process_modules() reports missing blobs and stops BEFORE writing
+            # Android.bp, Android.mk and BoardConfigVendor.mk.
+            PYTHONPATH="$android/tools/extract-utils${PYTHONPATH:+:$PYTHONPATH}" \
+              python3 extract-files.py "$dump" 2>&1 | tee -a "$log"
+            if grep -Fq 'Some files failed to process' "$log"; then
+              echo '::error::Vendor extraction is incomplete. See vendor-extraction.log for missing blob paths.'
+              exit 1
             fi
-          fi
-          cd ../../../..
 
-          cd SELinux-CIL-Decompiler
+            # Generate the Make/Soong metadata explicitly (supported by
+            # LineageOS extract-utils 22.1, in addition to its normal run()).
+            PYTHONPATH="$android/tools/extract-utils${PYTHONPATH:+:$PYTHONPATH}" \
+              python3 extract-files.py --regenerate_makefiles "$dump" 2>&1 | tee -a "$log"
+          elif [[ -f extract-files.sh ]]; then
+            bash extract-files.sh "$dump" 2>&1 | tee -a "$log"
+            # The legacy generator uses a separate setup-makefiles.sh.
+            if [[ -f setup-makefiles.sh ]]; then
+              bash setup-makefiles.sh 2>&1 | tee -a "$log"
+            fi
+          else
+            echo '::error::The generated tree has no extract-files.py or extract-files.sh'
+            exit 1
+          fi
+
+          [[ -d "$vendor_dir/proprietary" ]] || {
+            echo "::error::Vendor extraction produced no proprietary/ directory: $vendor_dir"
+            exit 1
+          }
+          blob_count="$(find "$vendor_dir/proprietary" -type f | wc -l)"
+          echo "Extracted regular files: $blob_count" | tee -a "$log"
+          [[ "$blob_count" -gt 0 ]] || {
+            echo '::error::Vendor extraction produced zero regular blob files'
+            exit 1
+          }
+
+          # Do not publish a misleading partial tree containing only
+          # proprietary/ and .gitattributes. The filename of the vendor product
+          # mk can differ between devices (LJ9-vendor.mk, FULL-64-vendor.mk).
+          missing=()
+          [[ -f "$vendor_dir/BoardConfigVendor.mk" ]] || missing+=(BoardConfigVendor.mk)
+          [[ -f "$vendor_dir/Android.bp" || -f "$vendor_dir/Android.mk" ]] || missing+=(Android.bp/Android.mk)
+          if ! find "$vendor_dir" -maxdepth 1 -type f -name '*-vendor.mk' -print -quit | grep -q .; then
+            missing+=('*-vendor.mk')
+          fi
+          echo 'Vendor repository root:' | tee -a "$log"
+          find "$vendor_dir" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort | tee -a "$log"
+          if (( ${#missing[@]} > 0 )); then
+            echo "::error::Missing vendor build files: ${missing[*]}. Check the extraction log, proprietary-files.txt and the aospdtgen extractor."
+            exit 1
+          fi
+          echo 'Vendor tree is complete enough to publish: proprietary files and build metadata exist.'
+
+      - name: Upload vendor extraction diagnostics
+        if: always() && inputs.GENERATE_VENDOR
+        uses: actions/upload-artifact@v4
+        with:
+          name: vendor-extraction-log-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            vendor-extraction.log
+            vendor-preflight.json
+            generated/android/device/**/proprietary-files.generated-original.txt
+            generated/android/device/**/proprietary-files.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Generate TWRP tree (when requested)
+        if: env.UPLOAD_TWRP_DT == 'true'
+        run: |
+          set -euo pipefail
+          src="$GITHUB_WORKSPACE/work/twrpdtgen"
+          mkdir -p "$GITHUB_WORKSPACE/work"
+          args=(--depth 1)
+          if [[ -n "$TWRPDTGEN_REF" ]]; then args+=(--branch "$TWRPDTGEN_REF"); fi
+          git clone "${args[@]}" "$TWRPDTGEN_REPO" "$src"
+          test -f "$src/pyproject.toml" || { echo 'Missing twrpdtgen pyproject.toml'; exit 1; }
+          python -m pip install "$src"
+          python -m twrpdtgen --help >/dev/null
+          printf 'twrpdtgen commit: %s\n' "$(git -C "$src" rev-parse HEAD)"
+          dump="$GITHUB_WORKSPACE/DumprX"
+          image="$(find "$dump/out" "$dump/input" -type f -name recovery.img -print -quit 2>/dev/null || true)"
+          if [[ -z "$image" ]]; then
+            image="$(find "$dump/out" "$dump/input" -type f -name boot.img -print -quit 2>/dev/null || true)"
+          fi
+          [[ -n "$image" ]] || { echo 'TWRP generator requires recovery.img or boot.img'; exit 1; }
+          mkdir -p "$GITHUB_WORKSPACE/generated/twrp"
+          ( cd "$GITHUB_WORKSPACE/generated/twrp" && python -m twrpdtgen "$image" )
+          [[ -d "$GITHUB_WORKSPACE/generated/twrp/output" ]] || {
+            echo 'TWRP generator did not produce an output directory'; exit 1;
+          }
+
+      - name: Finalize firmware-only dump before publishing
+        run: |
+          set -euo pipefail
+          dump="$GITHUB_WORKSPACE/DumprX/out"
+          [[ -d "$dump" ]] || { echo '::error::Missing extracted dump'; exit 1; }
+
+          # DumprX or generators may put a device tree directly into out/.
+          # Trees have their own GitLab repositories: they must not become
+          # top-level directories of android_dump_<manufacturer>_<device>.
+          # Only delete recognized generator OUTPUTS at the dump root; never
+          # delete firmware partitions such as system, vendor, odm or dtbo.
+          removed_trees=0
+          for name in \
+            aosp-device-tree aosp_device_tree \
+            lineage-device-tree lineageos-device-tree \
+            twrp-device-tree vendor-tree \
+            device-tree device_tree; do
+            candidate="$dump/$name"
+            if [[ -e "$candidate" || -L "$candidate" ]]; then
+              echo "Removing generated tree from dump: $name"
+              rm -rf -- "$candidate"
+              removed_trees=$((removed_trees + 1))
+            fi
+          done
+
+          # Follow the original gitlab.yml.txt policy: keep decompiled policy,
+          # but do not duplicate raw SELinux folders under selinux/.
+          # Original partition directories outside selinux/ are preserved.
           for part in system vendor product system_ext odm; do
-            target_path="${GITHUB_WORKSPACE}/sepolicy_work/${part}/etc/selinux"
-            if [ -d "$target_path" ]; then
-              python3 decompile_cil.py -s "$target_path" -o "${GITHUB_WORKSPACE}/DumprX/out/selinux/decompiled_${part}" || true
-              if [ -z "$(ls -A ${GITHUB_WORKSPACE}/DumprX/out/selinux/decompiled_${part} 2>/dev/null)" ]; then
-                rm -rf "${GITHUB_WORKSPACE}/DumprX/out/selinux/decompiled_${part}"
+            candidate="$dump/selinux/$part"
+            if [[ -d "$candidate" && ! -L "$candidate" ]]; then
+              echo "Removing duplicate SELinux input: selinux/$part"
+              rm -rf -- "$candidate"
+            fi
+          done
+
+          # Exactly as in gitlab.yml.txt: remove dangling symlinks only.
+          # Working firmware symlinks are not removed.
+          echo 'Removing broken symbolic links from dump:'
+          find "$dump" -type l ! -exec test -e {} \; -print -delete
+
+          # Explicit safety check so an accidental future generator change
+          # cannot silently publish the unwanted top-level device tree.
+          if [[ -e "$dump/aosp-device-tree" || -L "$dump/aosp-device-tree" ]]; then
+            echo '::error::aosp-device-tree must not be present in published dump'
+            exit 1
+          fi
+
+          if [[ ! -f "$dump/README.md" ]]; then
+            printf '# Firmware dump\n' > "$dump/README.md"
+          fi
+          {
+            printf '\n## Publishing cleanup\n'
+            printf '%s\n' '- Broken symbolic links removed; valid firmware symlinks preserved.'
+            printf '%s\n' '- Generated device trees are excluded from the firmware dump (published separately when selected).'
+            printf '%s\n' '- Duplicate SELinux input folders under `selinux/` are excluded; decompiled policy is retained.'
+            printf '%s\n' '- SenseTime entries and `.lic` files are excluded from Git publication.'
+          } >> "$dump/README.md"
+          {
+            echo '### Firmware-only dump cleanup'
+            echo "- Removed generated tree entries: $removed_trees"
+            echo '- Device trees are published only to their respective GitLab repositories.'
+            echo '- Removed broken links and duplicate SELinux inputs from firmware-only content.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Preflight Git and LFS sizes
+        run: |
+          set -euo pipefail
+          rm -rf "$GITHUB_WORKSPACE/DumprX/out/tmp"
+          python - <<'PY_PREFLIGHT'
+          import os
+          from pathlib import Path
+
+          root = Path(os.environ['GITHUB_WORKSPACE']) / 'DumprX' / 'out'
+          lfs_threshold = 50 * 1024 * 1024
+          github_max_file = 2_000_000_000  # Conservative GitHub Free 2 GB/file bound
+          size_total = size_lfs = n_lfs = n_files = 0
+          too_large = []
+          for directory, subdirs, filenames in os.walk(root, followlinks=False):
+              subdirs[:] = [name for name in subdirs if name not in ('.git', 'tmp')]
+              for name in filenames:
+                  file = Path(directory) / name
+                  if file.is_symlink():
+                      continue
+                  try:
+                      size = file.stat().st_size
+                  except OSError:
+                      continue
+                  n_files += 1
+                  size_total += size
+                  if size >= lfs_threshold:
+                      size_lfs += size
+                      n_lfs += 1
+                      if size > github_max_file:
+                          too_large.append((str(file.relative_to(root)), size))
+          def gib(n):
+              return f'{n / (1024**3):.2f} GiB'
+          print(f'Files: {n_files}; total: {gib(size_total)}')
+          print(f'Files >= 50 MiB: {n_lfs}; estimated LFS: {gib(size_lfs)}')
+          requested = os.environ.get('DUMP_UPLOAD_MODE', 'auto')
+          publish = os.environ.get('UPLOAD_FULL_DUMP') == 'true'
+          single_budget = float(os.environ['GITLAB_DUMP_SINGLE_BUDGET_GIB']) * 1024**3
+          part_budget = float(os.environ['GITLAB_DUMP_PART_BUDGET_GIB']) * 1024**3
+          if not 0 < single_budget <= 500 * 1024**3 or not 0 < part_budget < 10 * 1024**3:
+              raise SystemExit('::error::Single budget must be <=500 GiB; GitLab Free part budget must be <10 GiB')
+          if not publish:
+              layout = 'off'
+          elif requested == 'auto':
+              layout = 'single' if size_total <= single_budget else 'hybrid'
+          elif requested in ('single', 'split', 'hybrid'):
+              layout = requested
+          else:
+              raise SystemExit('::error::Unknown DUMP_UPLOAD_MODE: ' + requested)
+          if layout == 'single' and size_total > single_budget:
+              raise SystemExit(
+                  f'::error::A single GitLab Free project cannot safely hold '
+                  f'{gib(size_total)} (configured limit {gib(single_budget)}). '
+                  'Select DUMP_UPLOAD_MODE=hybrid/auto/split, or buy GitLab storage.'
+              )
+          with Path(os.environ['GITHUB_ENV']).open('a') as env_file:
+              env_file.write('DUMP_PUBLISH_LAYOUT=' + layout + '\n')
+          print(f'::notice::Dump publication layout: {layout}; '
+                f'single budget {gib(single_budget)}; part budget {gib(part_budget)}')
+          if layout == 'hybrid':
+              print('::notice::The full dump will be uploaded to a new GitLab project as a complete archive plus browsable catalog.')
+          if layout == 'split':
+              print('::notice::The original GitLab firmware project remains untouched. '
+                    'The full dump will be published in independent partXX GitLab projects.')
+          summary = Path(os.environ['GITHUB_STEP_SUMMARY'])
+          with summary.open('a') as file:
+              file.write('### Dump size before upload\n')
+              file.write(f'- Extracted files: {n_files}; total: {gib(size_total)}\n')
+              file.write(f'- LFS candidates: {n_lfs}; volume: {gib(size_lfs)}\n')
+              file.write(f'- Publication mode: **{layout}**\n')
+          if os.environ.get('PUBLISH_PROVIDER') == 'github':
+              quota = float(os.environ.get('GITHUB_LFS_QUOTA_GIB', '10'))
+              if quota <= 0:
+                  raise SystemExit('GITHUB_LFS_QUOTA_GIB must be greater than 0')
+              if too_large:
+                  for filename, size in too_large[:12]:
+                      print(f'::error::GitHub Free LFS 2 GB/file limit: {filename}: {size} bytes')
+                  raise SystemExit('GitHub upload not attempted: a file exceeds 2 GB')
+              if size_lfs > quota * (1024**3):
+                  raise SystemExit(
+                      f'GitHub upload not attempted: {gib(size_lfs)} estimated LFS exceeds '
+                      f'{quota:g} GiB configured budget. Use Releases for large firmware assets '
+                      'or change GITHUB_LFS_QUOTA_GIB when your account has more capacity.'
+                  )
+              print('::notice::This check cannot know LFS storage already used by your account, '
+                    'and cannot guarantee GitHub will accept a large repository.')
+          PY_PREFLIGHT
+
+      - name: Create or resolve firmware dump repository
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ -n "$GITLAB_TOKEN" ]] || { echo '::error::GITLAB_TOKEN secret is required'; exit 1; }
+          repo="android_dump_${BRAND}_${CODENAME}"
+          api=https://gitlab.com/api/v4
+          user_json="$(curl -fsS --header "PRIVATE-TOKEN: $GITLAB_TOKEN" "$api/user")"
+          username="$(printf '%s' "$user_json" | python -c 'import sys,json; print(json.load(sys.stdin)["username"])')"
+          # GitLab returns HTTP 301 for projects renamed/moved to another path.
+          # Only follow redirects back into GitLab's Projects API, so the
+          # PRIVATE-TOKEN header is never forwarded to another host.
+          cat > "$RUNNER_TEMP/gitlab_project_api.sh" <<'GITLAB_HELPERS'
+          gitlab_lookup() {
+            local full_path="$1" output="$2" encoded url headers status location attempt
+            encoded="$(printf '%s' "$full_path" | python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read(), safe=""))')"
+            url="https://gitlab.com/api/v4/projects/$encoded"
+            headers="$(mktemp)"
+            for attempt in 1 2 3 4 5; do
+              if ! status="$(curl -sS -D "$headers" -o "$output" -w '%{http_code}' \
+                  --header "PRIVATE-TOKEN: $GITLAB_TOKEN" "$url")"; then
+                rm -f "$headers"
+                return 1
+              fi
+              case "$status" in
+                301|302|307|308)
+                  location="$(sed -n '/^[Ll]ocation:/ { s/^[^:]*:[[:space:]]*//; s/\r$//; p; }' "$headers" | tail -n 1)"
+                  if [[ "$location" == /api/v4/projects/* ]]; then
+                    location="https://gitlab.com$location"
+                  fi
+                  if [[ "$location" != https://gitlab.com/api/v4/projects/* ]]; then
+                    echo "::error::Refusing unsafe GitLab API redirect: $location" >&2
+                    rm -f "$headers"
+                    return 1
+                  fi
+                  echo "::notice::GitLab API returned HTTP $status; following project redirect." >&2
+                  url="$location"
+                  ;;
+                *)
+                  rm -f "$headers"
+                  printf '%s\n' "$status"
+                  return 0
+                  ;;
+              esac
+            done
+            rm -f "$headers"
+            echo '::error::GitLab project lookup exceeded five redirects' >&2
+            return 1
+          }
+
+          gitlab_canonical_project() {
+            local json="$1" owner="$2"
+            python3 - "$json" "$owner" <<'PY_PROJECT'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding='utf-8') as stream:
+              project = json.load(stream)
+          owner = sys.argv[2]
+          full_path = project['path_with_namespace']
+          ssh_url = project['ssh_url_to_repo']
+          web_url = project['web_url']
+          if not full_path.startswith(owner + '/'):
+              raise SystemExit('::error::Resolved project is outside the authenticated GitLab namespace: ' + full_path)
+          if ssh_url != 'git@gitlab.com:' + full_path + '.git':
+              raise SystemExit('::error::Unexpected GitLab SSH remote: ' + ssh_url)
+          if web_url != 'https://gitlab.com/' + full_path:
+              raise SystemExit('::error::Unexpected GitLab project web URL: ' + web_url)
+          print(ssh_url)
+          print(web_url)
+          print(full_path)
+          PY_PROJECT
+          }
+          GITLAB_HELPERS
+          source "$RUNNER_TEMP/gitlab_project_api.sh"
+          echo "GITLAB_USERNAME=$username" >> "$GITHUB_ENV"
+          if [[ "${DUMP_PUBLISH_LAYOUT:-off}" != 'single' ]]; then
+            echo "::notice::Firmware layout ${DUMP_PUBLISH_LAYOUT:-off}: base dump repository is not created or pushed."
+            exit 0
+          fi
+
+          project_json="$(mktemp)"
+          status="$(gitlab_lookup "$username/$repo" "$project_json")"
+          # A small new dump can still fail if the destination project already
+          # contains old LFS objects/history. In auto mode, check existing usage
+          # and publish to new part repositories instead of hitting read-only.
+          if [[ "$status" == 200 && "${DUMP_UPLOAD_MODE:-auto}" == auto ]]; then
+            project_id="$(python3 - "$project_json" <<'PY_ID'
+          import json, sys
+          print(json.load(open(sys.argv[1]))['id'])
+          PY_ID
+          )"
+            stats_json="$(mktemp)"
+            if curl --fail-with-body -sS                 --header "PRIVATE-TOKEN: $GITLAB_TOKEN"                 "$api/projects/$project_id?statistics=true" > "$stats_json"; then
+              used="$(python3 - "$stats_json" <<'PY_USAGE'
+          import json, sys
+          p = json.load(open(sys.argv[1]))
+          stats = p.get('statistics') or {}
+          print(int(stats.get('repository_size') or 0) + int(stats.get('lfs_objects_size') or 0))
+          PY_USAGE
+          )"
+              if (( used > 9 * 1024 * 1024 * 1024 )); then
+                echo "::warning::Existing GitLab repo uses $(numfmt --to=iec "$used") (Git+LFS); using complete archive + browsable catalog."
+                echo 'DUMP_PUBLISH_LAYOUT=hybrid' >> "$GITHUB_ENV"
+                rm -f "$project_json" "$stats_json"
+                exit 0
               fi
             fi
-          done
-          cd ..
-        fi
-        rm -rf sepolicy_work
-        
-        echo "=== Удаление оригинальных папок SELinux ==="
-        for part in system vendor product system_ext odm; do
-          if [ -d "DumprX/out/selinux/${part}" ]; then
-            echo "Удаление оригинальной папки SELinux: ${part}"
-            rm -rf "DumprX/out/selinux/${part}"
+            rm -f "$stats_json"
           fi
-        done
+          case "$status" in
+            200) echo "Found existing GitLab firmware project (HTTP 200)" ;;
+            404)
+              echo "GitLab firmware project not found; creating $username/$repo"
+              curl --fail-with-body -sS --request POST \
+                --header "PRIVATE-TOKEN: $GITLAB_TOKEN" \
+                --data-urlencode "name=$repo" --data-urlencode "path=$repo" \
+                --data-urlencode 'visibility=public' \
+                --data-urlencode 'description=MediaTek (MTK) firmware dump. For MTK devices only.' \
+                "$api/projects" > "$project_json"
+              ;;
+            *) echo "::error::GitLab lookup failed (HTTP $status)"; exit 1 ;;
+          esac
+          project_info="$(gitlab_canonical_project "$project_json" "$username")"
+          mapfile -t project_fields <<< "$project_info"
+          remote="${project_fields[0]}"
+          web_url="${project_fields[1]}"
+          canonical_path="${project_fields[2]}"
+          rm -f "$project_json"
+          if [[ "$canonical_path" != "$username/$repo" ]]; then
+            echo "::notice::Project is now $canonical_path (requested $username/$repo); using canonical GitLab remote."
+          fi
+          {
+            echo "GITLAB_USERNAME=$username"
+            echo "PUBLISH_REMOTE=$remote"
+            echo "PUBLISH_WEB_URL=$web_url"
+            echo "PUBLISH_BRANCH_URL=$web_url/-/tree/$DUMP_BRANCH"
+          } >> "$GITHUB_ENV"
+          echo "Repository: $web_url"
 
-    - name: Create Gitlab Repository
-      run: |
-        curl --header "PRIVATE-TOKEN: ${{ secrets.GITLAB_TOKEN }}" -X POST "https://gitlab.com/api/v4/projects?name=android_dump_${{ env.MANUFACTURER_NAME }}_${{ env.VENDOR_NAME }}&visibility=public" > repo.json
-        echo "USERNAME=$(cat repo.json | grep -o '"username":"[^"]*' | cut -d'"' -f4)" >> $GITHUB_ENV
-        cat repo.json
-        
-    - name: Create or Check Gitlab Repository
-      run: |
-        PROJECT_NAME="android_dump_${{ env.MANUFACTURER_NAME }}_${{ env.VENDOR_NAME }}"
-        USER_INFO=$(curl --header "PRIVATE-TOKEN: ${{ secrets.GITLAB_TOKEN }}" "https://gitlab.com/api/v4/user")
-        USERNAME=$(echo "$USER_INFO" | grep -o '"username":"[^"]*' | cut -d'"' -f4)
-        echo "USERNAME=$USERNAME" >> $GITHUB_ENV
-        
-        STATUS_CODE=$(curl --header "PRIVATE-TOKEN: ${{ secrets.GITLAB_TOKEN }}" -s -o /dev/null -w "%{http_code}" "https://gitlab.com/api/v4/projects/${USERNAME}%2F${PROJECT_NAME}")
-        
-        if [ "$STATUS_CODE" = "200" ]; then
-          echo "✅ Репозиторий ${PROJECT_NAME} уже существует. Будет выполнено обновление."
-        else
-          echo "📁 Репозиторий ${PROJECT_NAME} не найден (Статус: $STATUS_CODE). Создаем новый..."
-          curl --header "PRIVATE-TOKEN: ${{ secrets.GITLAB_TOKEN }}" -X POST "https://gitlab.com/api/v4/projects?name=${PROJECT_NAME}&visibility=public"
-        fi
+      - name: Configure SSH for GitLab
+        env:
+          GITLAB_SSH_KEY: ${{ secrets.GITLAB_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          [[ -n "$GITLAB_SSH_KEY" ]] || { echo '::error::GITLAB_SSH_KEY secret is required'; exit 1; }
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$GITLAB_SSH_KEY" > "$HOME/.ssh/id_ed25519"
+          chmod 600 "$HOME/.ssh/id_ed25519"
+          ssh-keyscan -H gitlab.com >> "$HOME/.ssh/known_hosts" 2>/dev/null
 
-    - name: Push Dump to GitLab via SSH
-      env:
-        SSH_KEY: ${{ secrets.GITLAB_SSH_KEY }}
-      run: |
-        mkdir -p ~/.ssh
-        echo "$SSH_KEY" > ~/.ssh/id_ed25519
-        chmod 600 ~/.ssh/id_ed25519
-        ssh-keyscan gitlab.com >> ~/.ssh/known_hosts
-        
-        cd DumprX/out
-        echo "=== Очистка битых символических ссылок в рабочей зоне ==="
-        find . -type l ! -exec test -e {} \; -delete
+      - name: Publish optional device trees to GitLab
+        if: env.GENERATE_VENDOR == 'true' || env.UPLOAD_LINEAGE_DT == 'true' || env.UPLOAD_TWRP_DT == 'true'
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          GITLAB_TREE_BUDGET_GIB: ${{ vars.GITLAB_TREE_BUDGET_GIB || '9.5' }}
+        run: |
+          set -euo pipefail
+          [[ -n "${GITLAB_TOKEN:-}" ]] || { echo '::error::Missing GITLAB_TOKEN'; exit 1; }
+          [[ -n "${GITLAB_USERNAME:-}" ]] || { echo '::error::No GitLab username; check repository preparation'; exit 1; }
+          tree_brand="${TREE_BRAND:-$BRAND}"
+          tree_codename="${TREE_CODENAME:-$CODENAME}"
+          api='https://gitlab.com/api/v4'
+          source "$RUNNER_TEMP/gitlab_project_api.sh"
 
-        if [ ! -f README.md ]; then
-          echo "# Android Firmware Dump: ${{ env.VENDOR_NAME }}" > README.md
-        fi
+          publish_tree() {
+            local source="$1" repo="$2" branch="$3"
+            [[ -d "$source" ]] || { echo "::error::Missing generated tree: $source"; return 1; }
 
-        echo "" >> README.md
-        echo "## Applied Patches & Processing (Custom)" >> README.md
-        echo "* **SELinux Policy Extraction:** Decoupled and successfully decompiled Android SEPolicy binary contexts into human-readable CIL/policy structures (\`selinux/decompiled_*\`)." >> README.md
-        echo "* **Symlink Cleanup:** Automated purging of broken, dangling, and invalid symbolic links within the workspace environment to ensure tree integrity (\`find . -type l ! -exec test -e {} \; -delete\`)." >> README.md
-        echo "" >> README.md
-        echo "---" >> README.md
-        echo "*Patched automatically via Custom GitHub Actions workflow.*" >> README.md
+            # Prepare and validate the complete local Git/LFS commit BEFORE
+            # creating a remote project. An unsuccessful upload must not create
+            # another empty GitLab project that displays setup instructions.
+            (
+              cd "$source"
+              rm -rf .git
+              git init -b "$branch"
+              git config user.name "${USER_NAME:-github-actions[bot]}"
+              git config user.email "$GIT_AUTHOR_EMAIL"
+              git config core.quotepath false
+              git config pack.threads 2
+              git lfs install --local
 
-        rm -rf .git .gitignore .gitattributes
-        
-        git init
-        git lfs install
-        
-        git config --global user.name "${{ env.UN }}"
-        git config --global user.email "${{ env.UEM }}"
-        
-        find . \( -name "*sensetime*" -o -name "*.lic" \) | cut -d'/' -f'2-' >| .gitignore
-        git branch -M ${{ env.BRANCH }}
-        
-        git remote add origin git@gitlab.com:${{ env.USERNAME }}/android_dump_${{ env.MANUFACTURER_NAME }}_${{ env.VENDOR_NAME }}.git
-        
-        find . -type f -size +100M -exec git lfs track {} \;
-        if [ -f .gitattributes ]; then
-            git add .gitattributes
-            git commit -s -m "Setup Git LFS"
-            git push -u origin ${{ env.BRANCH }} --force
-        fi
-        
-        DUMP_DIR_LIST=$(find -type d -not -empty -printf "%P\n" | grep -v / | grep -v .git)
-        for dir in ${DUMP_DIR_LIST}; do
-            git add ${dir}
-            git commit -s -m "dump: ${dir}: import/update dump for ${{ env.VENDOR_NAME }}
-            Firmware: ${{ github.event.inputs.FIRMWARE_URL }}"
-            git push -u origin ${{ env.BRANCH }} --force
-        done
-        
-        git add .
-        git commit -s -m "dump: import/update remaining dump for ${{ env.VENDOR_NAME }}
-        Firmware: ${{ github.event.inputs.FIRMWARE_URL }}"
-        git push -u origin ${{ env.BRANCH }} --force
-        
-    - name: Create vendor tree
-      if: env.GVT == 'true'
-      run: |
-        codename=$(cat ${{ github.workspace }}/codename.txt)
-        brand=$(cat ${{ github.workspace }}/brand.txt)
-        DT_DIR="${{ github.workspace }}/vnd_project/android/device/$brand/$codename"
-        
-        mkdir -p ${{ github.workspace }}/vnd_project/dump
-        mkdir -p ${{ github.workspace }}/vnd_project/android/device/"$brand"/"$codename"
-        mkdir -p ${{ github.workspace }}/vnd_project/android/vendor/"$brand"/"$codename"
-        
-        cp -r DumprX/out/* ${{ github.workspace }}/vnd_project/dump/ 2>/dev/null || true
-        
-        if [ -d DumprX/out/aosp-device-tree ]; then
-           echo "📦 Найдено дерево устройства в DumprX/out/aosp-device-tree/"
-           cp -r DumprX/out/aosp-device-tree/* ${{ github.workspace }}/vnd_project/android/device/"$brand"/"$codename"/
-        fi
-        
-        cd ${{ github.workspace }}/vnd_project
-        
-        echo "📜 Используем проверенный Bash-формат. Клонируем утилиты lineageOS..."
-        git clone --depth=1 https://github.com/LineageOS/android_tools_extract-utils -b lineage-18.1 ./android/tools/extract-utils
-        git clone --depth=1 https://github.com/LineageOS/android_prebuilts_extract-tools -b lineage-18.1 ./android/prebuilts/extract-tools
+              # GitLab Free rejects normal Git blobs >= 100 MiB.
+              # Set up Git LFS before 'git add', including extensions that
+              # wouldn't normally be considered binaries (png, wav, etc.).
+              local large_count=0
+              while IFS= read -r -d '' path; do
+                git lfs track -- "$path"
+                large_count=$((large_count + 1))
+              done < <(find . -type f -size +49M \
+                -not -path './.git/*' -printf '%P\0')
 
-        if [ -d "$DT_DIR" ]; then
-          echo "🛠️ Корректируем дерево устройства в $DT_DIR..."
-          cd "$DT_DIR"
-          
-          # На всякий случай переводим в ловеркейс для сопоставления со старыми конфигами full_64
-          low_codename=$(echo "$codename" | tr '[:upper:]' '[:lower:]')
-          
-          # 1. Заменяем FULL-64 внутри содержимого всех файлов (.sh, .mk, bp)
-          find . -type f -exec sed -i "s/FULL-64/$codename/g" {} +
-          find . -type f -exec sed -i "s/full_64/$low_codename/g" {} +
-          
-          # 2. Переименовываем конфигурационные файлы, содержащие FULL-64 в названии
-          find . -name "*FULL-64*" | while read -r file; do
-            new_file=$(echo "$file" | sed "s/FULL-64/$codename/g")
-            mv "$file" "$new_file"
+              git add -A
+              if git diff --cached --quiet; then
+                echo "::error::No generated files to publish in $source"
+                exit 1
+              fi
+
+              # Verify the staged version of each large working-tree file,
+              # not just that a .gitattributes file happened to be created.
+              # GitLab's pre-receive hook checks Git objects, not file sizes
+              # on disk. Fail before publishing if any object escaped LFS.
+              python3 - <<'PY_LFS_CHECK'
+          import os
+          import subprocess
+          from pathlib import Path
+
+          entries = subprocess.check_output(
+              ['git', 'ls-files', '--stage', '-z']).split(b'\0')
+          large_paths = []
+          total_bytes = 0
+          problems = []
+          for entry in entries:
+              if not entry:
+                  continue
+              info, raw_path = entry.split(b'\t', 1)
+              mode, sha, stage = info.decode('ascii').split()
+              if mode not in ('100644', '100755'):
+                  continue
+              name = os.fsdecode(raw_path)
+              path = Path(name)
+              if not path.is_file() or path.is_symlink():
+                  continue
+              size = path.stat().st_size
+              total_bytes += size
+              if size >= 50 * 1024**2:
+                  large_paths.append((name, sha, size))
+
+          # A budget preflight prevents an obvious quota failure, even when
+          # LFS pointers fix the 100 MiB individual blob restriction.
+          budget_gib = float(os.environ['GITLAB_TREE_BUDGET_GIB'])
+          if budget_gib <= 0:
+              raise SystemExit('GITLAB_TREE_BUDGET_GIB must be greater than zero')
+          print(f'Tree total files: {total_bytes / 1024**3:.2f} GiB, '
+                f'large LFS candidates: {len(large_paths)}, '
+                f'configured budget: {budget_gib:g} GiB')
+          if total_bytes > budget_gib * 1024**3:
+              raise SystemExit(
+                  f'::error::Tree is {total_bytes / 1024**3:.2f} GiB; '
+                  f'this exceeds the configured GitLab Git+LFS budget of '
+                  f'{budget_gib:g} GiB. Free projects have a 10 GiB '
+                  'repository+LFS storage cap. Split the tree or use paid storage.'
+              )
+
+          for name, sha, size in large_paths:
+              attr = subprocess.check_output(
+                  ['git', 'check-attr', '--cached', 'filter', '--', name],
+                  text=True).strip()
+              staged_size = int(subprocess.check_output(
+                  ['git', 'cat-file', '-s', sha], text=True).strip())
+              blob = subprocess.check_output(['git', 'cat-file', 'blob', sha])
+              if (not attr.endswith(': lfs') or
+                  staged_size >= 100 * 1024**2 or
+                  not blob.startswith(b'version https://git-lfs.github.com/spec/v1\n')):
+                  problems.append(f'{name}: working file={size} bytes, '
+                                  f'staged blob={staged_size} bytes, attr={attr}')
+
+          # Also catch any other normal Git object above the Free limit.
+          oids = []
+          for entry in entries:
+              if not entry:
+                  continue
+              info, _ = entry.split(b'\t', 1)
+              mode, sha, stage = info.decode('ascii').split()
+              if mode in ('100644', '100755'):
+                  oids.append(sha)
+          if oids:
+              sizes = subprocess.check_output(
+                  ['git', 'cat-file', '--batch-check=%(objectsize)'],
+                  input=('\n'.join(oids) + '\n').encode('ascii')).splitlines()
+              oversized = [s for s in sizes if int(s) >= 100 * 1024**2]
+              if oversized:
+                  problems.append(f'{len(oversized)} staged Git blob(s) >= 100 MiB')
+
+          if problems:
+              for problem in problems[:25]:
+                  print('::error::Git LFS preflight: ' + problem)
+              raise SystemExit('Unsafe Git blobs found. No project was pushed.')
+          print('Git LFS preflight passed: all large files are LFS pointers.')
+          PY_LFS_CHECK
+
+              git commit -m "Auto-generated MTK tree for $tree_codename"
+              echo "Prepared $repo: $large_count large file(s) tracked by Git LFS."
+            )
+
+            # Only now resolve/create the GitLab repository.
+            local status tree_json tree_info
+            local -a tree_fields
+            tree_json="$(mktemp)"
+            status="$(gitlab_lookup "${GITLAB_USERNAME}/${repo}" "$tree_json")"
+            case "$status" in
+              200) echo "GitLab tree repository exists: $repo" ;;
+              404)
+                curl --fail-with-body -sS --request POST \
+                  --header "PRIVATE-TOKEN: $GITLAB_TOKEN" \
+                  --data-urlencode "name=$repo" \
+                  --data-urlencode "path=$repo" \
+                  --data-urlencode 'visibility=public' \
+                  --data-urlencode "description=MediaTek (MTK) device tree for $tree_codename" \
+                  "$api/projects" > "$tree_json" ;;
+              *) echo "::error::GitLab project lookup returned HTTP $status for $repo"; return 1 ;;
+            esac
+            tree_info="$(gitlab_canonical_project "$tree_json" "$GITLAB_USERNAME")"
+            mapfile -t tree_fields <<< "$tree_info"
+            rm -f "$tree_json"
+            if [[ "${tree_fields[2]}" != "${GITLAB_USERNAME}/${repo}" ]]; then
+              echo "::notice::GitLab tree project moved to ${tree_fields[2]}; using canonical path."
+            fi
+
+            (
+              cd "$source"
+              git remote add origin "${tree_fields[0]}"
+              # LFS uploads occur over the GitLab LFS transport using the
+              # configured SSH identity. Upload objects before the Git ref.
+              git lfs push origin "$branch"
+              git push -u origin "HEAD:refs/heads/$branch"
+            )
+            echo "- [$repo](${tree_fields[1]}/-/tree/$branch)" >> "$GITHUB_STEP_SUMMARY"
+          }
+
+          if [[ "$GENERATE_VENDOR" == 'true' ]]; then
+            publish_tree "$GITHUB_WORKSPACE/generated/android/vendor/$tree_brand/$tree_codename" \
+              "android_vendor_${tree_brand}_${tree_codename}" "vendor-${tree_codename}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          fi
+          if [[ "$UPLOAD_LINEAGE_DT" == 'true' ]]; then
+            publish_tree "$GITHUB_WORKSPACE/generated/android/device/$tree_brand/$tree_codename" \
+              "lineage_device_${tree_brand}_${tree_codename}" "lineage-${tree_codename}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          fi
+          if [[ "$UPLOAD_TWRP_DT" == 'true' ]]; then
+            mapfile -d '' trees < <(find "$GITHUB_WORKSPACE/generated/twrp/output" \
+              -type f -name BoardConfig.mk -print0)
+            [[ "${#trees[@]}" -eq 1 ]] || {
+              echo '::error::Cannot uniquely locate generated TWRP tree'; exit 1;
+            }
+            publish_tree "$(dirname "${trees[0]}")" \
+              "twrp_device_${tree_brand}_${tree_codename}" "twrp-${tree_codename}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          fi
+
+      - name: Publish complete firmware archive and browsable GitLab catalog
+        if: env.DUMP_PUBLISH_LAYOUT == 'hybrid'
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ -n "$GITLAB_TOKEN" ]] || { echo '::error::GITLAB_TOKEN is missing'; exit 1; }
+          source "$RUNNER_TEMP/gitlab_project_api.sh"
+
+          # Use a separate project: the original LJ9 project is already at its Git+LFS quota.
+          repo="android_dump_${BRAND}_${CODENAME}_full"
+          project_json="$(mktemp)"
+          status="$(gitlab_lookup "$GITLAB_USERNAME/$repo" "$project_json")"
+          case "$status" in
+            200) echo "Reusing the hybrid GitLab project: $repo" ;;
+            404)
+              curl -fsS --retry 3 --request POST \
+                --header "PRIVATE-TOKEN: $GITLAB_TOKEN" \
+                --data-urlencode "name=$repo" --data-urlencode "path=$repo" \
+                --data-urlencode 'visibility=public' \
+                --data-urlencode "description=MTK firmware complete archive and browsable file index for ${CODENAME}" \
+                'https://gitlab.com/api/v4/projects' > "$project_json"
+              ;;
+            *) echo "::error::GitLab lookup failed for hybrid project (HTTP $status)"; exit 1 ;;
+          esac
+          mapfile -t project_fields < <(gitlab_canonical_project "$project_json" "$GITLAB_USERNAME")
+          remote="${project_fields[0]}"
+          web_url="${project_fields[1]}"
+          project_id="$(python3 - "$project_json" <<'PY_PROJECT_ID'
+          import json, sys
+          info = json.load(open(sys.argv[1], encoding='utf-8'))
+          if info.get('packages_enabled') is False:
+              raise SystemExit('::error::Package Registry is disabled for this project; enable it in GitLab settings.')
+          print(info['id'])
+          PY_PROJECT_ID
+          )"
+          rm -f "$project_json"
+
+          # Unique version avoids corrupting a previously published snapshot.
+          package_name='firmware-dump'
+          package_version="run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          package_base="https://gitlab.com/api/v4/projects/${project_id}/packages/generic/${package_name}/${package_version}"
+          archive_name='firmware.tar.zst'
+          dump="$GITHUB_WORKSPACE/DumprX/out"
+          index="$RUNNER_TEMP/firmware-hybrid-index"
+          mkdir -p "$index"
+          rm -rf "$index"
+          mkdir -p "$index"
+
+          export HYBRID_DUMP="$dump" HYBRID_INDEX="$index"
+          export HYBRID_PROJECT_ID="$project_id" HYBRID_PACKAGE_VERSION="$package_version"
+          export HYBRID_PACKAGE_NAME="$package_name" HYBRID_PROJECT_WEB="$web_url"
+          export HYBRID_REAL_FILE_LIMIT_KIB="${GITLAB_HYBRID_REAL_FILE_LIMIT_KIB:-128}"
+          export HYBRID_GIT_BUDGET_MIB="${GITLAB_HYBRID_GIT_BUDGET_MIB:-256}"
+
+          # Produce a browsable Git tree and complete SHA-256 file catalog.
+          # For large files, create an explicitly labelled .download.md entry rather than
+          # an invalid binary file or a deceptive Git LFS pointer.
+          python3 - <<'PY_BUILD_CATALOG'
+          import hashlib, json, os, shutil, stat
+          from pathlib import Path
+
+          root = Path(os.environ['HYBRID_DUMP'])
+          index = Path(os.environ['HYBRID_INDEX'])
+          real_limit = int(os.environ['HYBRID_REAL_FILE_LIMIT_KIB']) * 1024
+          budget = int(os.environ['HYBRID_GIT_BUDGET_MIB']) * 1024**2
+          if not (0 <= real_limit <= 10 * 1024**2 and 0 < budget <= 1024**3):
+              raise SystemExit('::error::Hybrid Git budget invalid: use <=10 MiB per file and <=1024 MiB total')
+          used = 0
+          entries = []
+          sha_hasher = lambda: hashlib.sha256()
+
+          for directory, dirs, files in os.walk(root, followlinks=False):
+              dirs.sort(); files.sort()
+              srcdir = Path(directory)
+              rel_dir = srcdir.relative_to(root)
+              # Preserve symbolic links to directories without following their contents.
+              linked_dirs = [name for name in dirs if (srcdir / name).is_symlink()]
+              dirs[:] = [name for name in dirs if name not in linked_dirs and name != '.git']
+              for name in files + linked_dirs:
+                  path = srcdir / name
+                  rel = rel_dir / name
+                  if '.git' in rel.parts or rel.parts[0] == 'tmp':
+                      continue
+                  rel_str = rel.as_posix()
+                  destination = index / rel
+                  destination.parent.mkdir(parents=True, exist_ok=True)
+                  if path.is_symlink():
+                      target = os.readlink(path)
+                      entries.append({'path': rel_str, 'type': 'symlink', 'target': target})
+                      placeholder = destination.with_name(destination.name + '.symlink.md')
+                      placeholder.write_text('# Symbolic link (catalog entry)\n\n'
+                          + f'- Original path: `{rel_str}`\n- Target: `{target}`\n'
+                          + '- The complete symlink is preserved in the package archive.\n', encoding='utf-8')
+                      continue
+                  if not path.is_file():
+                      continue
+                  s = path.stat()
+                  h = sha_hasher()
+                  with path.open('rb') as stream:
+                      for block in iter(lambda: stream.read(4 * 1024**2), b''):
+                          h.update(block)
+                  digest = h.hexdigest()
+                  record = {'path': rel_str, 'type': 'file', 'bytes': s.st_size,
+                            'sha256': digest, 'mode': stat.S_IMODE(s.st_mode)}
+                  entries.append(record)
+                  # Avoid special Git control files and excluded proprietary/license paths
+                  # in the lightweight Git browser; they remain in the COMPLETE archive.
+                  lowercase = rel_str.lower()
+                  can_copy = (s.st_size <= real_limit and used + s.st_size <= budget
+                      and not any(part.startswith('.git') for part in rel.parts)
+                      and 'sensetime' not in lowercase and not lowercase.endswith('.lic')
+                      and rel.name not in ('README.md', 'manifest.json', 'download_full_dump.py'))
+                  if can_copy:
+                      shutil.copy2(path, destination)
+                      used += s.st_size
+                  else:
+                      placeholder = destination.with_name(destination.name + '.download.md')
+                      placeholder.write_text(
+                          '# Archive-only file — catalog entry\n\n'
+                          + f'Original path: `{rel_str}`  \nSize: {s.st_size:,} bytes  \n'
+                          + f'SHA-256: `{digest}`  \n\n'
+                          + 'This is a **catalog page, not the binary file**. '
+                            'Download the complete firmware archive using the root README and restore script.\n',
+                          encoding='utf-8')
+
+          summary = {'schema': 1, 'package_name': os.environ['HYBRID_PACKAGE_NAME'],
+                     'package_version': os.environ['HYBRID_PACKAGE_VERSION'],
+                     'project_id': int(os.environ['HYBRID_PROJECT_ID']),
+                     'project_web_url': os.environ['HYBRID_PROJECT_WEB'],
+                     'archive': 'firmware.tar.zst', 'chunks': [], 'files': entries}
+          (index / 'manifest.json').write_text(json.dumps(summary, ensure_ascii=True, indent=2) + '\n', encoding='utf-8')
+          print(f'Catalog: {len(entries)} entries, {used / 1024**2:.1f} MiB of original small files in Git')
+          PY_BUILD_CATALOG
+
+          # Archive uploads are streamed in fixed-size chunks to avoid needing another
+          # 14+ GiB of runner disk. Each finished 900 MiB chunk is uploaded then removed.
+          export HYBRID_PACKAGE_BASE="$package_base"
+          export HYBRID_CHUNK_LOG="$RUNNER_TEMP/firmware-hybrid-chunks.tsv"
+          export HYBRID_CHUNK_TEMP="$RUNNER_TEMP/hybrid-chunk-current"
+          : > "$HYBRID_CHUNK_LOG"
+          cat > "$RUNNER_TEMP/hybrid-upload-chunk.sh" <<'UPLOAD_CHUNK'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          [[ -n "${FILE:-}" ]] || { echo '::error::GNU split did not provide FILE'; exit 1; }
+          name="$(basename "$FILE")"
+          trap 'rm -f -- "$HYBRID_CHUNK_TEMP"' EXIT
+          cat > "$HYBRID_CHUNK_TEMP"
+          size="$(stat -c %s "$HYBRID_CHUNK_TEMP")"
+          digest="$(sha256sum "$HYBRID_CHUNK_TEMP" | awk '{print $1}')"
+          url="$HYBRID_PACKAGE_BASE/$name"
+          response="$(mktemp)"
+          trap 'rm -f -- "$HYBRID_CHUNK_TEMP" "$response"' EXIT
+          # HTTP Basic credentials are not forwarded to a third-party redirected host.
+          status="$(curl -sS --fail-with-body --retry 4 --retry-delay 5 --location \
+            --user "ci:$GITLAB_TOKEN" --upload-file "$HYBRID_CHUNK_TEMP" \
+            -o "$response" -w '%{http_code}' "$url")"
+          if [[ "$status" != 201 ]]; then
+            echo "::error::Package upload failed for $name (HTTP $status)"
+            cat "$response"
+            exit 1
+          fi
+          printf '%s\t%s\t%s\n' "$name" "$size" "$digest" >> "$HYBRID_CHUNK_LOG"
+          echo "Uploaded $name ($(numfmt --to=iec "$size"), sha256=${digest:0:12}...)"
+          UPLOAD_CHUNK
+          chmod +x "$RUNNER_TEMP/hybrid-upload-chunk.sh"
+
+          printf 'Creating and streaming complete firmware archive from %s\n' "$dump"
+          # This is a *post-cleanup* dump; symlinks stay symlinks, even if they point
+          # outside the tree. tar includes original file bytes including .lic/SenseTime.
+          tar --format=posix --sort=name --exclude='./.git' -C "$dump" -cf - . \
+            | zstd -T2 -5 -c \
+            | split -b 900M -d -a 3 --filter="$RUNNER_TEMP/hybrid-upload-chunk.sh" \
+              - "$RUNNER_TEMP/firmware.tar.zst.part"
+
+          # Insert the uploaded package checksums into the manifest and generate a
+          # portable, tested-at-build-time restore tool (Python 3 + tar + zstd).
+          python3 - <<'PY_FINISH_CATALOG'
+          import json, os
+          from pathlib import Path
+
+          path = Path(os.environ['HYBRID_INDEX']) / 'manifest.json'
+          manifest = json.loads(path.read_text(encoding='utf-8'))
+          for line in Path(os.environ['HYBRID_CHUNK_LOG']).read_text().splitlines():
+              name, size, digest = line.split('\t')
+              manifest['chunks'].append({'filename': name, 'bytes': int(size), 'sha256': digest})
+          if not manifest['chunks']:
+              raise SystemExit('::error::Archive split produced no uploaded chunks')
+          path.write_text(json.dumps(manifest, indent=2, ensure_ascii=True) + '\n')
+          readme = f'''# Full MediaTek firmware dump — {os.environ['CODENAME']}
+
+          This single GitLab project contains **both** a directory-by-directory firmware
+          catalog and a **complete, checksum-verified snapshot** in Package Registry.
+
+          - Browse normal directories (`system/`, `vendor/`, `product/`, etc.) in this Git repo.
+          - Small files are present in their original form when they fit the lightweight budget.
+          - Large/binary entries named `*.download.md` are **catalog entries**; they are **not** firmware binaries.
+          - A manifest lists **all** files with original paths, byte counts and SHA-256 values.
+          - The complete set of firmware files and symbolic links lives in the `.tar.zst` archive.
+          - Generated device trees are published separately, not in the firmware archive.
+          - The archive reflects the workflow's firmware-only cleanup (e.g. generated trees,
+            broken symlinks and duplicate SELinux inputs are omitted).
+
+          ## Get the complete restored dump
+
+          Requires Python 3, GNU tar and `zstd` (`sudo apt install zstd` on Ubuntu).
+
+          ```bash
+          python3 download_full_dump.py --output dump
+          ```
+
+          This fetches all archive chunks from GitLab Package Registry, validates their
+          SHA-256 checksums, restores the firmware, and validates the file inventory.
+
+          Package version: `{manifest['package_version']}`; archive chunks: {len(manifest['chunks'])}.
+          [Package registry]({manifest['project_web_url']}/-/packages).
+
+          GitLab.com Free limits Git+LFS to 10 GiB per project. This catalog avoids
+          presenting archive-only files as real Git binaries and uses Package Registry
+          for the complete dataset. Registry service limits/availability still apply.
+          '''
+          (Path(os.environ['HYBRID_INDEX']) / 'README.md').write_text(readme, encoding='utf-8')
+          PY_FINISH_CATALOG
+
+          cat > "$index/download_full_dump.py" <<'PY_DOWNLOAD'
+          #!/usr/bin/env python3
+          """Download, restore and SHA-256 verify the full MTK firmware dump."""
+          import argparse
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import sys
+          import urllib.request
+
+          HERE = Path(__file__).resolve().parent
+
+          def digest_file(path):
+              h = hashlib.sha256()
+              with path.open('rb') as stream:
+                  for block in iter(lambda: stream.read(4 * 1024**2), b''):
+                      h.update(block)
+              return h.hexdigest()
+
+          def download(url, destination):
+              # Public project packages are retrieved without credentials; redirects to
+              # object storage do not receive a PRIVATE-TOKEN header.
+              with urllib.request.urlopen(url, timeout=120) as response, destination.open('wb') as target:
+                  shutil.copyfileobj(response, target, 4 * 1024**2)
+
+          def main():
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument('--output', default='dump', help='Extraction directory')
+              parser.add_argument('--cache', default='firmware-chunks', help='Chunk cache')
+              parser.add_argument('--verify-only', action='store_true', help='Verify already restored files')
+              args = parser.parse_args()
+              manifest = json.loads((HERE / 'manifest.json').read_text(encoding='utf-8'))
+              output = Path(args.output).resolve()
+              cache = Path(args.cache).resolve()
+              files = manifest['files']
+              if not args.verify_only:
+                  if shutil.which('zstd') is None or shutil.which('tar') is None:
+                      parser.error('GNU tar and zstd are required for restoration')
+                  output.mkdir(parents=True, exist_ok=True)
+                  cache.mkdir(parents=True, exist_ok=True)
+                  chunks = []
+                  for item in manifest['chunks']:
+                      dest = cache / item['filename']
+                      url = ('https://gitlab.com/api/v4/projects/{}/packages/generic/{}/{}/{}'
+                          .format(manifest['project_id'], manifest['package_name'],
+                                  manifest['package_version'], item['filename']))
+                      if not (dest.is_file() and dest.stat().st_size == item['bytes']
+                              and digest_file(dest) == item['sha256']):
+                          print('Downloading', item['filename'], flush=True)
+                          temp = dest.with_name(dest.name + '.download')
+                          try:
+                              download(url, temp)
+                              if temp.stat().st_size != item['bytes'] or digest_file(temp) != item['sha256']:
+                                  raise RuntimeError('Bad archive chunk checksum: ' + item['filename'])
+                              temp.replace(dest)
+                          finally:
+                              temp.unlink(missing_ok=True)
+                      print('Verified chunk:', item['filename'], flush=True)
+                      chunks.append(str(dest))
+                  # Stream directly into tar: no assembled 14+ GiB intermediate file.
+                  with subprocess.Popen(['cat', *chunks], stdout=subprocess.PIPE) as cat:
+                      with subprocess.Popen(['zstd', '-dc'], stdin=cat.stdout, stdout=subprocess.PIPE) as zstd:
+                          cat.stdout.close()
+                          with subprocess.Popen(['tar', '--no-same-owner', '-xf', '-', '-C', str(output)],
+                                                stdin=zstd.stdout) as tar:
+                              zstd.stdout.close()
+                              if tar.wait() != 0 or zstd.wait() != 0 or cat.wait() != 0:
+                                  raise RuntimeError('Archive extraction failed')
+              errors = []
+              for entry in files:
+                  relative = Path(entry['path'])
+                  # Ignore malformed paths rather than allowing escape outside output.
+                  if relative.is_absolute() or '..' in relative.parts:
+                      raise RuntimeError('Unsafe path in manifest: ' + entry['path'])
+                  item = output / relative
+                  if entry['type'] == 'symlink':
+                      if not item.is_symlink() or os.readlink(item) != entry['target']:
+                          errors.append(entry['path'] + ' (symbolic link)')
+                  elif item.is_symlink() or not item.is_file():
+                      errors.append(entry['path'] + ' (missing / incorrect file type)')
+                  elif item.stat().st_size != entry['bytes'] or digest_file(item) != entry['sha256']:
+                      errors.append(entry['path'] + ' (size / SHA-256 mismatch)')
+                  if len(errors) >= 20:
+                      break
+              if errors:
+                  raise RuntimeError('Verification failed:\n' + '\n'.join(errors))
+              print('RESTORED + VERIFIED:', len(files), 'files/symlinks in', output)
+
+          if __name__ == '__main__':
+              try:
+                  main()
+              except Exception as exc:
+                  sys.exit('ERROR: ' + str(exc))
+          PY_DOWNLOAD
+          chmod +x "$index/download_full_dump.py"
+          python3 -m py_compile "$index/download_full_dump.py"
+          rm -rf "$index/__pycache__"
+
+          (
+            cd "$index"
+            # Reserved branch contains the browsable snapshot and *only* lightweight data.
+            git init -b "$DUMP_BRANCH"
+            git config user.name "${USER_NAME:-github-actions[bot]}"
+            git config user.email "$GIT_AUTHOR_EMAIL"
+            git config pack.threads 2
+            git add -A
+            git commit -m "Catalog complete MTK $CODENAME firmware; package $package_version"
+            git remote add origin "$remote"
+            remote_line="$(git ls-remote --heads origin "refs/heads/$DUMP_BRANCH")"
+            remote_oid="${remote_line%%$'\t'*}"
+            if [[ -n "$remote_line" ]]; then
+              git push --force-with-lease="refs/heads/$DUMP_BRANCH:$remote_oid" \
+                -u origin "HEAD:refs/heads/$DUMP_BRANCH"
+            else
+              git push -u origin "HEAD:refs/heads/$DUMP_BRANCH"
+            fi
+          )
+          {
+            echo '### Complete firmware + GitLab browsing (hybrid mode)'
+            echo "- Project: $web_url"
+            echo "- Browse: $web_url/-/tree/$DUMP_BRANCH"
+            echo "- Package version: $package_version"
+            echo '- Restore: python3 download_full_dump.py --output dump'
+            echo '- Real small files appear in the Git tree; large binaries have clearly labelled catalog entries.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish oversized firmware dump as independent GitLab part repositories
+        if: env.DUMP_PUBLISH_LAYOUT == 'split'
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ -n "${GITLAB_USERNAME:-}" ]] || { echo '::error::Missing GitLab username'; exit 1; }
+          source "$RUNNER_TEMP/gitlab_project_api.sh"
+          dump="$GITHUB_WORKSPACE/DumprX/out"
+          repo_prefix="android_dump_${BRAND}_${CODENAME}"
+          plan="$RUNNER_TEMP/dump_part_plan.json"
+          uploads="$RUNNER_TEMP/dump_part_uploads.jsonl"
+          : > "$uploads"
+
+          # GitLab Free gives each project up to 10 GiB combined Git+LFS.
+          # The plan uses smaller, deterministic bins; every stored file keeps
+          # its original dump-relative path for a later lossless merge.
+          python3 - "$dump" "$plan" "$repo_prefix" <<'PY_PLAN'
+          import json
+          import os
+          import sys
+          from collections import defaultdict
+          from pathlib import Path
+
+          root, output, prefix = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+          max_bytes = int(float(os.environ['GITLAB_DUMP_PART_BUDGET_GIB']) * (1024 ** 3))
+          if max_bytes < 1024**3 or max_bytes >= 10 * 1024**3:
+              raise SystemExit('::error::GITLAB_DUMP_PART_BUDGET_GIB must be >=1 and <10')
+          groups = defaultdict(list)
+          for here, directories, filenames in os.walk(root, followlinks=False):
+              # os.walk lists symlinks to directories in directories, not in
+              # filenames. Include those links as original dump entries.
+              linked_directories = [name for name in directories
+                                    if (Path(here) / name).is_symlink()]
+              directories[:] = sorted(
+                  name for name in directories
+                  if name not in ('.git', 'tmp')
+                  and 'sensetime' not in name.lower()
+                  and name not in linked_directories
+              )
+              for name in sorted(filenames + linked_directories):
+                  file = Path(here) / name
+                  relative = file.relative_to(root).as_posix()
+                  if ('sensetime' in relative.lower()
+                          or name.lower().endswith('.lic')
+                          or relative in ('.gitignore', '.gitattributes')
+                          or '/.git/' in '/' + relative + '/'):
+                      continue
+                  if not (file.is_file() or file.is_symlink()):
+                      continue
+                  is_link = file.is_symlink()
+                  size = len(os.readlink(file).encode()) if is_link else file.stat().st_size
+                  if size > max_bytes:
+                      raise SystemExit(
+                          f'::error::{relative} ({size / 1024**3:.2f} GiB) '
+                          f'exceeds per-project budget {max_bytes / 1024**3:.2f} GiB. '
+                          'Use external object storage or increase GitLab quota.'
+                      )
+                  groups[relative.split('/', 1)[0]].append({
+                      'path': relative, 'bytes': size, 'symlink': is_link
+                  })
+
+          # Prefer keeping a complete top-level firmware partition together.
+          # Split within a partition only when it cannot fit in one project.
+          bins = []
+          def allocate(entries):
+              total = sum(item['bytes'] for item in entries)
+              for part in bins:
+                  if part['bytes'] + total <= max_bytes:
+                      part['files'].extend(entries)
+                      part['bytes'] += total
+                      return
+              bins.append({'files': list(entries), 'bytes': total})
+
+          group_sorted = sorted(
+              groups.items(),
+              key=lambda pair: (-sum(item['bytes'] for item in pair[1]), pair[0])
+          )
+          for name, entries in group_sorted:
+              total = sum(item['bytes'] for item in entries)
+              if total <= max_bytes:
+                  allocate(entries)
+              else:
+                  for item in sorted(entries, key=lambda x: (-x['bytes'], x['path'])):
+                      allocate([item])
+
+          if not bins:
+              raise SystemExit('::error::Nothing to publish in the firmware dump')
+          parts = []
+          for number, part in enumerate(bins, 1):
+              if number > 99:
+                  raise SystemExit('::error::More than 99 part repositories required')
+              repo = f'{prefix}_part{number:02d}'
+              part['files'].sort(key=lambda entry: entry['path'])
+              parts.append({
+                  'number': number,
+                  'repo': repo,
+                  'bytes': part['bytes'],
+                  'files': part['files'],
+              })
+          result = {
+              'codename': os.environ['CODENAME'],
+              'branch': os.environ['DUMP_BRANCH'],
+              'total_bytes': sum(part['bytes'] for part in parts),
+              'part_budget_bytes': max_bytes,
+              'parts': parts,
+          }
+          output.write_text(json.dumps(result, indent=2, ensure_ascii=False) + '\n')
+          print('Publishing full firmware dump across these GitLab projects:')
+          for part in parts:
+              print(f"  {part['repo']}: {part['bytes'] / 1024**3:.2f} GiB, "
+                    f"{len(part['files'])} entries")
+          PY_PLAN
+
+          publish_part() {
+            local number="$1" repo="" stage="" branch="$DUMP_BRANCH"
+            local tree_json status info remote web_url project_path
+            local -a project_fields
+            repo="$(python3 - "$plan" "$number" <<'PY_PART_NAME'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          print(d['parts'][int(sys.argv[2])-1]['repo'])
+          PY_PART_NAME
+          )"
+            stage="$RUNNER_TEMP/firmware-part-$number"
+            rm -rf -- "$stage"
+            mkdir -p "$stage"
+            PART_NO="$number" PART_STAGE="$stage" python3 - "$dump" "$plan" <<'PY_STAGE'
+          import errno
+          import json
+          import os
+          import shutil
+          import sys
+          from pathlib import Path
+
+          root, plan = Path(sys.argv[1]), json.load(open(sys.argv[2]))
+          index = int(os.environ['PART_NO']) - 1
+          part = plan['parts'][index]
+          stage = Path(os.environ['PART_STAGE'])
+          for entry in part['files']:
+              source = root / entry['path']
+              dest = stage / entry['path']
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              if entry['symlink']:
+                  dest.symlink_to(os.readlink(source))
+              else:
+                  try:
+                      os.link(source, dest)
+                  except OSError as ex:
+                      if ex.errno not in (errno.EXDEV, errno.EPERM):
+                          raise
+                      shutil.copy2(source, dest)
+          (stage / f'README-PART-{part["number"]:02d}.md').write_text(
+              f'# Firmware dump part {part["number"]} of {len(plan["parts"])}\n\n'
+              'This repository contains only a part of the original MTK dump. '
+              'Keep file paths unchanged and merge all part repositories '\
+              'before running extract tools. The index repository provides a manifest.\n'
+          )
+          PY_STAGE
+
+            (
+              cd "$stage"
+              git init -b "$branch"
+              git config user.name "${USER_NAME:-github-actions[bot]}"
+              git config user.email "$GIT_AUTHOR_EMAIL"
+              git config pack.threads 2
+              git lfs install --local
+              while IFS= read -r -d '' file; do
+                git lfs track -- "${file#./}"
+              done < <(find . -type f -size +49M -not -path './.git/*' -print0)
+              touch .gitattributes
+              git add -- .gitattributes "README-PART-$(printf '%02d' "$number").md"
+              git commit -m "Initialize $repo split firmware dump"
+            )
+
+            tree_json="$(mktemp)"
+            status="$(gitlab_lookup "$GITLAB_USERNAME/$repo" "$tree_json")"
+            case "$status" in
+              200) echo "Existing GitLab part repository: $repo" ;;
+              404)
+                curl --fail-with-body -sS --request POST \
+                  --header "PRIVATE-TOKEN: $GITLAB_TOKEN" \
+                  --data-urlencode "name=$repo" --data-urlencode "path=$repo" \
+                  --data-urlencode 'visibility=public' \
+                  --data-urlencode "description=MTK firmware dump part $number; see ${repo_prefix}_index for merge instructions" \
+                  'https://gitlab.com/api/v4/projects' > "$tree_json" ;;
+              *) echo "::error::GitLab lookup HTTP $status for part repo $repo"; return 1 ;;
+            esac
+            info="$(gitlab_canonical_project "$tree_json" "$GITLAB_USERNAME")"
+            mapfile -t project_fields <<< "$info"
+            rm -f -- "$tree_json"
+            remote="${project_fields[0]}"
+            web_url="${project_fields[1]}"
+            project_path="${project_fields[2]}"
+            (
+              cd "$stage"
+              git remote add origin "$remote"
+              git config "lfs.${web_url}.git/info/lfs.locksverify" false
+              local remote_line remote_oid
+              remote_line="$(git ls-remote --heads origin "refs/heads/$branch")"
+              remote_oid="${remote_line%%$'\t'*}"
+              if [[ -n "$remote_line" ]]; then
+                git push --force-with-lease="refs/heads/$branch:$remote_oid" \
+                  -u origin "HEAD:refs/heads/$branch"
+              else
+                git push -u origin "HEAD:refs/heads/$branch"
+              fi
+
+              # Keep Git pushes bounded; Git LFS files are uploaded first.
+              local batch_count=0 batch_bytes=0 batch_limit=$((320 * 1024 * 1024))
+              local file bytes
+              flush_part_batch() {
+                if (( batch_count == 0 )); then return; fi
+                if ! git diff --cached --quiet; then
+                  git commit -m "Import $repo firmware batch"
+                  git lfs push origin "$branch"
+                  git push origin "HEAD:refs/heads/$branch"
+                fi
+                batch_count=0
+                batch_bytes=0
+              }
+              while IFS= read -r -d '' file; do
+                case "$file" in
+                  ./README-PART-*.md|./.gitattributes) continue ;;
+                esac
+                bytes="$(stat -c %s -- "$file")"
+                if (( batch_count > 0 && (batch_bytes + bytes > batch_limit || batch_count >= 240) )); then
+                  flush_part_batch
+                fi
+                git add -- "$file"
+                batch_count=$((batch_count + 1))
+                batch_bytes=$((batch_bytes + bytes))
+              done < <(find . -path './.git' -prune -o \
+                \( -type f -o -type l \) -print0 | sort -z)
+              flush_part_batch
+              git add -A
+              if ! git diff --cached --quiet; then
+                git commit -m "Complete $repo firmware import"
+                git lfs push origin "$branch"
+                git push origin "HEAD:refs/heads/$branch"
+              fi
+            )
+            PART_NUMBER="$number" PART_WEB_URL="$web_url" PART_PROJECT_PATH="$project_path" \
+              PART_REPO="$repo" python3 - "$uploads" <<'PY_UPLOAD_RECORD'
+          import json, os, sys
+          with open(sys.argv[1], 'a') as stream:
+              stream.write(json.dumps({
+                  'number': int(os.environ['PART_NUMBER']),
+                  'repo': os.environ['PART_REPO'],
+                  'web_url': os.environ['PART_WEB_URL'],
+                  'path': os.environ['PART_PROJECT_PATH']
+              }) + '\n')
+          PY_UPLOAD_RECORD
+            rm -rf -- "$stage"
+            echo "::notice::Published split part $number: $web_url"
+          }
+
+          while IFS= read -r number; do
+            publish_part "$number"
+          done < <(python3 - "$plan" <<'PY_PART_LIST'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          for p in d['parts']:
+              print(p['number'])
+          PY_PART_LIST
+          )
+
+          # A small independent index links all parts, so a full reconstruction
+          # does not depend on the legacy dump repo that is already read-only.
+          index_repo="${repo_prefix}_index"
+          index_stage="$RUNNER_TEMP/firmware-index"
+          rm -rf "$index_stage"
+          mkdir -p "$index_stage"
+          INDEX_STAGE="$index_stage" python3 - "$plan" "$uploads" <<'PY_INDEX'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          data = json.load(open(sys.argv[1]))
+          remotes = {line['number']: line for line in
+                     (json.loads(x) for x in open(sys.argv[2]) if x.strip())}
+          index = Path(os.environ['INDEX_STAGE'])
+          manifest = {
+              'device': data['codename'],
+              'branch': data['branch'],
+              'total_bytes': data['total_bytes'],
+              'parts': [
+                  {'number': part['number'], 'repository': remotes[part['number']]['web_url'],
+                   'branch': data['branch'], 'bytes': part['bytes'],
+                   'entries': len(part['files'])}
+                  for part in data['parts']
+              ],
+              'files': [
+                  {'path': entry['path'], 'part': part['number'],
+                   'bytes': entry['bytes'], 'symlink': entry['symlink']}
+                  for part in data['parts'] for entry in part['files']
+              ],
+          }
+          (index / 'manifest.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + '\n')
+          lines = [
+              f'# MediaTek {data["codename"]} firmware dump — split index',
+              '',
+              'GitLab Free projects are limited to 10 GiB for Git + LFS combined. '
+              'The original dump has been split across independent repositories.',
+              '',
+              '## Parts',
+          ]
+          for part in manifest['parts']:
+              lines.append(f'- [Part {part["number"]:02d}]({part["repository"]}): '
+                           f'{part["bytes"] / 1024**3:.2f} GiB, {part["entries"]} entries')
+          lines.extend([
+              '', '## Reassemble on Linux', '',
+              'Install Git LFS and rsync. Clone all parts and copy their contents '
+              'into one directory **with their original relative paths**:', '',
+              '```bash', 'git lfs install', 'mkdir -p firmware-merged',
+          ])
+          for part in manifest['parts']:
+              lines.append(
+                  f'git clone --branch {data["branch"]} --single-branch '
+                  f'{part["repository"]}.git firmware-part{part["number"]:02d}'
+              )
+              lines.append(
+                  f'rsync -a --exclude=.git --exclude=README-PART-*.md '
+                  f'firmware-part{part["number"]:02d}/ firmware-merged/'
+              )
+          lines.extend(['```', '',
+                        'Run `python3 verify_dump.py firmware-merged` '
+                        'to check all expected paths and file sizes.',
+                        '', 'Working symlinks that reference another part '
+                        'become valid after the merge.',
+                        '', 'This index preserves a complete file list but '
+                        'does not contain the firmware binary files itself.', ''])
+          (index / 'README.md').write_text('\n'.join(lines))
+          (index / 'verify_dump.py').write_text('''#!/usr/bin/env python3
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          manifest = json.loads((Path(__file__).parent / 'manifest.json').read_text())
+          root = Path(sys.argv[1])
+          failures = []
+          for item in manifest['files']:
+              file = root / item['path']
+              if not os.path.lexists(file):
+                  failures.append('MISSING: ' + item['path'])
+              elif bool(file.is_symlink()) != item['symlink']:
+                  failures.append('TYPE: ' + item['path'])
+              elif not item['symlink'] and file.stat().st_size != item['bytes']:
+                  failures.append('SIZE: ' + item['path'])
+          for error in failures[:100]:
+              print(error)
+          print(f"Checked {len(manifest['files'])} paths; failures: {len(failures)}")
+          raise SystemExit(1 if failures else 0)
+          ''')
+          PY_INDEX
+
+          tree_json="$(mktemp)"
+          status="$(gitlab_lookup "$GITLAB_USERNAME/$index_repo" "$tree_json")"
+          case "$status" in
+            200) echo "Updating firmware split index: $index_repo" ;;
+            404)
+              curl --fail-with-body -sS --request POST \
+                --header "PRIVATE-TOKEN: $GITLAB_TOKEN" \
+                --data-urlencode "name=$index_repo" --data-urlencode "path=$index_repo" \
+                --data-urlencode 'visibility=public' \
+                --data-urlencode "description=Index for split MediaTek (MTK) firmware dump $CODENAME" \
+                'https://gitlab.com/api/v4/projects' > "$tree_json" ;;
+            *) echo "::error::GitLab lookup HTTP $status for firmware index"; exit 1 ;;
+          esac
+          mapfile -t index_fields < <(gitlab_canonical_project "$tree_json" "$GITLAB_USERNAME")
+          rm -f "$tree_json"
+          (
+            cd "$index_stage"
+            git init -b "$DUMP_BRANCH"
+            git config user.name "${USER_NAME:-github-actions[bot]}"
+            git config user.email "$GIT_AUTHOR_EMAIL"
+            git add -A
+            git commit -m "Index split firmware dump for $CODENAME"
+            git remote add origin "${index_fields[0]}"
+            remote_line="$(git ls-remote --heads origin "refs/heads/$DUMP_BRANCH")"
+            remote_oid="${remote_line%%$'\t'*}"
+            if [[ -n "$remote_line" ]]; then
+              git push --force-with-lease="refs/heads/$DUMP_BRANCH:$remote_oid" \
+                -u origin "HEAD:refs/heads/$DUMP_BRANCH"
+            else
+              git push -u origin "HEAD:refs/heads/$DUMP_BRANCH"
+            fi
+          )
+          {
+            echo '### Full firmware dump published as multiple GitLab projects'
+            echo "- Index: ${index_fields[1]}/-/tree/$DUMP_BRANCH"
+            echo '- Existing full-dump project was not modified.'
+            echo '- All original dump paths are preserved; reassemble using index instructions.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload firmware dump with Git and LFS
+        if: env.DUMP_PUBLISH_LAYOUT == 'single'
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/DumprX/out"
+          # Guard the publication boundary: never publish the generated tree,
+          # including when DumprX changes its output layout later in the job.
+          for name in aosp-device-tree aosp_device_tree lineage-device-tree \
+                      lineageos-device-tree twrp-device-tree vendor-tree \
+                      device-tree device_tree; do
+            rm -rf -- "$name"
           done
-          
-          # То же самое для возможных файлов с именем full_64
-          find . -name "*full_64*" | while read -r file; do
-            new_file=$(echo "$file" | sed "s/full_64/$low_codename/g")
-            mv "$file" "$new_file"
-          done
-          
-          echo "✅ Все упоминания FULL-64 успешно заменены на чистый кодовый синоним: $codename!"
-          
-          echo "Запускаем extract-files.sh..."
-          chmod +x *.sh
-          bash extract-files.sh ${{ github.workspace }}/vnd_project/dump/
-        else
-          echo "❌ Ошибка: Папка дерева устройства не найдена: $DT_DIR"
-          exit 1
-        fi
-        
-    - name: Uploading Vendor Tree
-      if: env.GVT == 'true'
-      env:
-        GH_TOKEN: ${{ secrets.GTOKEN }}
-      run: |
-        codename=$(cat ${{ github.workspace }}/codename.txt)
-        brand=$(cat ${{ github.workspace }}/brand.txt)
-        
-        cd ${{ github.workspace }}/vnd_project/android/vendor/"$brand"/"$codename"
-        git init
-        git branch -M vendor-"$codename"-$(date +%Y%m%d)
-        git add .
-        git commit -s -m "$codename: initial vendor tree"
-        gh repo create android_vendor_"$brand"_"$codename" --public --description="Vendor tree for $codename" --source=. --remote=origin --push
-        echo "🌳 **Vendor Tree:** [android_vendor_${brand}_${codename}](https://github.com/${{ github.repository_owner }}/android_vendor_${brand}_${codename})" >> $GITHUB_STEP_SUMMARY
+          find . -type l ! -exec test -e {} \; -print -delete
+          rm -rf .git
+          git init -b "$DUMP_BRANCH"
+          git config user.name "${USER_NAME:-github-actions[bot]}"
+          git config user.email "$GIT_AUTHOR_EMAIL"
+          git config pack.threads 2
+          git lfs install --local
+          git remote add origin "$PUBLISH_REMOTE"
 
-    - name: Uploading LineageOS Device Tree
-      if: env.LOT == 'true'
-      env:
-        GH_TOKEN: ${{ secrets.GTOKEN }}
-      run: |
-        codename=$(cat ${{ github.workspace }}/codename.txt)
-        brand=$(cat ${{ github.workspace }}/brand.txt)
-        cd ${{ github.workspace }}/vnd_project/android/device/"$brand"/"$codename"
-        git init
-        git branch -M lineage-"$codename"-$(date +%Y%m%d)
-        git add .
-        git commit -s -m "$codename: LineageOS device tree"
-        gh repo create lineage_device_"$brand"_"$codename" --public --description="LineageOS tree for $codename" --source=. --remote=origin --push
-      continue-on-error: true
+          # As in gitlab.yml.txt: exclude SenseTime paths and .lic files
+          # from publication. Retain existing DumprX ignore rules if any.
+          cat >> .gitignore <<'DUMP_GITIGNORE'
+          # Firmware dump publishing exclusions (case-insensitive glob classes)
+          *[sS][eE][nN][sS][eE][tT][iI][mM][eE]*
+          *.[lL][iI][cC]
+          DUMP_GITIGNORE
 
-    - name: Uploading preview of images
-      uses: actions/upload-artifact@v4
-      with: 
-        name: Preview images
-        path: |
-          /home/Auto-Firmware-Dumper/boot.img
-          /home/Auto-Firmware-Dumper/recovery.img
-          /home/Auto-Firmware-Dumper/vendor_boot.img
-          /home/Auto-Firmware-Dumper/init_boot.img
-          /home/Auto-Firmware-Dumper/dtbo.img
-          /home/Auto-Firmware-Dumper/dtb.img
-        if-no-files-found: ignore
-      continue-on-error: true
-      
+          # Always initialize LFS rules before staging firmware content.
+          # Do not track paths that have to be excluded from Git entirely.
+          while IFS= read -r -d '' file; do
+            lower="${file,,}"
+            if [[ "$lower" == *sensetime* || "$lower" == *.lic ]]; then
+              continue
+            fi
+            git lfs track -- "$file"
+          done < <(find . -type f -size +49M -not -path './.git/*' -printf '%P\0')
+          touch .gitattributes
+          git add -- README.md .gitattributes .gitignore
+          git commit -m "Initialize firmware dump for $CODENAME"
+
+          # Replace only the managed firmware branch, protecting concurrent edits.
+          # No uncontrolled --force is used.
+          remote_line="$(git ls-remote --heads origin "refs/heads/$DUMP_BRANCH")"
+          remote_oid="${remote_line%%$'\t'*}"
+          if [[ -n "$remote_line" ]]; then
+            git push --force-with-lease="refs/heads/$DUMP_BRANCH:$remote_oid" \
+              -u origin "HEAD:refs/heads/$DUMP_BRANCH"
+          else
+            git push -u origin "HEAD:refs/heads/$DUMP_BRANCH"
+          fi
+
+          # GitHub enforces a 2 GiB push limit. Commit and upload in manageable
+          # batches within each top-level folder; also works the same on GitLab.
+          batch_limit=$((384 * 1024 * 1024))
+          batch_count=0
+          batch_bytes=0
+          batch_no=0
+          group_label=''
+          flush_batch() {
+            if (( batch_count == 0 )); then return 0; fi
+            if ! git diff --cached --quiet; then
+              batch_no=$((batch_no + 1))
+              git commit -m "Import $group_label batch $batch_no for $CODENAME"
+              git push origin "HEAD:refs/heads/$DUMP_BRANCH"
+              sleep "${PUSH_PAUSE_SECONDS:-10}"
+            fi
+            batch_count=0
+            batch_bytes=0
+          }
+          while IFS= read -r -d '' file; do
+            case "$file" in ./README.md|./.gitattributes|./.gitignore) continue ;; esac
+            path="${file#./}"
+            # git add -A -- <ignored-path> exits nonzero on an explicit
+            # ignored file. Skip exclusions in the batched import as well.
+            lower="${path,,}"
+            if [[ "$lower" == *sensetime* || "$lower" == *.lic ]]; then
+              continue
+            fi
+            if [[ "$path" == */* ]]; then top="${path%%/*}"; else top='root'; fi
+            if [[ "$top" != "$group_label" ]]; then
+              flush_batch
+              group_label="$top"
+              batch_no=0
+            fi
+            # stat follows no symbolic links: the staged symlink size is small.
+            size="$(stat -c %s -- "$file")"
+            if (( batch_count > 0 && (batch_bytes + size > batch_limit || batch_count >= 200) )); then
+              flush_batch
+            fi
+            git add -A -- "$file"
+            batch_count=$((batch_count + 1))
+            batch_bytes=$((batch_bytes + size))
+          done < <(find . -path './.git' -prune -o \
+            \( -type f -o -type l \) -print0 | sort -z)
+          flush_batch
+
+          # Catch .gitignore, deletions, or any other unstaged residual changes.
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "Complete firmware dump for $CODENAME"
+            git push origin "HEAD:refs/heads/$DUMP_BRANCH"
+          fi
+          {
+            echo "### Published firmware dump"
+            echo "- Provider: $PUBLISH_PROVIDER"
+            echo "- Repository: $PUBLISH_WEB_URL"
+            echo "- Branch: $PUBLISH_BRANCH_URL"
+            echo "- MediaTek (MTK) devices only"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload small firmware images (if available)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-images-${{ github.run_id }}
+          path: |
+            DumprX/out/boot/*.img
+            DumprX/out/recovery/*.img
+            DumprX/out/vendor_boot/*.img
+            DumprX/out/init_boot/*.img
+            DumprX/out/dtbo/*.img
+          if-no-files-found: ignore
+          retention-days: 7
